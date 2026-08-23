@@ -1,0 +1,77 @@
+param(
+    [switch]$RebuildHost,
+    [switch]$RebuildPlugin
+)
+
+$ErrorActionPreference = "Stop"
+$Repo = Split-Path -Parent $PSScriptRoot
+$Receiver = Join-Path $Repo "windows\receiver"
+$ObsPlugin = Join-Path $Repo "obs-plugin"
+$ReleaseDir = Join-Path $Repo "release"
+$HostExe = Join-Path $Receiver "dist\CamDroid\CamDroid.exe"
+$PluginDll = Join-Path $ObsPlugin "dist\camdroid-audio.dll"
+$IssFile = Join-Path $PSScriptRoot "CamDroid.iss"
+$SetupExe = Join-Path $ReleaseDir "CamDroid-Setup-v0.6.2.exe"
+$ShaFile = Join-Path $ReleaseDir "CamDroid-Setup-v0.6.2-SHA256.txt"
+
+if ($RebuildHost -or -not (Test-Path $HostExe)) {
+    Write-Host "Compilando CamDroid Host..."
+    & (Join-Path $Receiver "build_exe.ps1")
+    if ($LASTEXITCODE -ne 0) { throw "Build do host falhou" }
+}
+
+if ($RebuildPlugin -or -not (Test-Path $PluginDll)) {
+    Write-Host "Compilando plugin OBS..."
+    & (Join-Path $ObsPlugin "build_windows.ps1")
+    if ($LASTEXITCODE -ne 0) { throw "Build do plugin OBS falhou" }
+}
+
+if (-not (Test-Path $HostExe)) { throw "CamDroid.exe nao encontrado: $HostExe" }
+if (-not (Test-Path $PluginDll)) { throw "Plugin OBS nao encontrado: $PluginDll" }
+if (-not (Test-Path $IssFile)) { throw "Script Inno Setup nao encontrado: $IssFile" }
+
+$iscc = $null
+$isccCandidates = @(
+    # Winget / per-user install
+    (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+
+    # Traditional machine-wide installs
+    $(if (${env:ProgramFiles(x86)}) { Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe" }),
+    $(if ($env:ProgramFiles) { Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe" }),
+
+    # PATH, if available
+    $(try { (Get-Command ISCC.exe -ErrorAction Stop).Source } catch { $null })
+)
+
+foreach ($candidate in $isccCandidates) {
+    if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+        $iscc = [string]$candidate
+        break
+    }
+}
+
+if (-not $iscc) {
+    throw "Inno Setup 6 nao encontrado. Verifique se ISCC.exe esta instalado via Winget, Program Files ou PATH."
+}
+
+New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
+Remove-Item -Force -ErrorAction SilentlyContinue $SetupExe
+Remove-Item -Force -ErrorAction SilentlyContinue $ShaFile
+
+Write-Host "Gerando instalador com: $iscc"
+& $iscc "/Qp" $IssFile
+if ($LASTEXITCODE -ne 0) {
+    throw "Inno Setup falhou (exit code $LASTEXITCODE)."
+}
+
+if (-not (Test-Path $SetupExe)) {
+    throw "Instalador nao foi encontrado em: $SetupExe"
+}
+
+$hash = (Get-FileHash -Algorithm SHA256 $SetupExe).Hash.ToLowerInvariant()
+"$hash  CamDroid-Setup-v0.6.2.exe" | Set-Content -Encoding ASCII $ShaFile
+
+Write-Host ""
+Write-Host "OK: $SetupExe" -ForegroundColor Green
+Write-Host "SHA256: $hash"
+Write-Host "O instalador inclui CamDroid Host + runtime + plugin nativo do OBS." -ForegroundColor Green

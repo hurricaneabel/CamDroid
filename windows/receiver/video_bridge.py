@@ -316,6 +316,75 @@ class ObsVideoBridge:
         return valid >= 8 and dark >= 8
 
     @classmethod
+    def _y_row_is_black(cls, plane, width: int, height: int, y: int) -> bool:
+        """Detect a true black letterbox row from the I420 luma plane."""
+        if width <= 0 or height <= 0:
+            return False
+        y = max(0, min(height - 1, int(y)))
+        src = cls._plane_view(plane)
+        line_size = int(getattr(plane, "line_size", width) or width)
+        samples = (0.08, 0.18, 0.30, 0.42, 0.50, 0.58, 0.70, 0.82, 0.92)
+        dark = 0
+        valid = 0
+        for fx in samples:
+            x = min(width - 1, max(0, int(width * fx)))
+            off = y * line_size + x
+            if off >= len(src):
+                continue
+            valid += 1
+            if int(src[off]) <= 28:
+                dark += 1
+        return valid >= 8 and dark >= 8
+
+    @classmethod
+    def _looks_like_letterboxed_landscape_yuv(cls, yuv, width: int, height: int) -> bool:
+        """Return True for a centered 16:9 image inside a portrait encoded frame."""
+        if height <= width or width <= 0:
+            return False
+
+        expected_content_h = int(round(width * 9.0 / 16.0))
+        if expected_content_h <= 0 or expected_content_h >= height:
+            return False
+
+        expected_top = (height - expected_content_h) // 2
+        expected_bottom = expected_top + expected_content_h - 1
+        margin = max(8, height // 100)
+
+        top_probes = (
+            margin,
+            max(margin, expected_top // 2),
+            max(margin, expected_top - margin),
+        )
+        bottom_probes = (
+            min(height - 1 - margin, expected_bottom + margin),
+            min(height - 1 - margin, (expected_bottom + height) // 2),
+            height - 1 - margin,
+        )
+
+        y_plane = yuv.planes[0]
+        top_black = sum(
+            cls._y_row_is_black(y_plane, width, height, y)
+            for y in top_probes
+        )
+        bottom_black = sum(
+            cls._y_row_is_black(y_plane, width, height, y)
+            for y in bottom_probes
+        )
+        if top_black < 2 or bottom_black < 2:
+            return False
+
+        content_probes = (
+            expected_top + max(2, margin),
+            height // 2,
+            expected_bottom - max(2, margin),
+        )
+        active = sum(
+            not cls._y_row_is_black(y_plane, width, height, y)
+            for y in content_probes
+        )
+        return active >= 1
+
+    @classmethod
     def _looks_like_letterboxed_portrait_yuv(cls, yuv, width: int, height: int) -> bool:
         """Return True for a centered 9:16 image inside a landscape 16:9 frame."""
         if width <= height or height <= 0:
@@ -354,10 +423,11 @@ class ObsVideoBridge:
     def _visible_geometry(self, yuv, width: int, height: int) -> tuple[int, int, int, int]:
         """Return x, y, width, height to publish to OBS.
 
-        The encoded H.264 dimensions can stay landscape during phone portrait
-        rotation. In that case the centered 9:16 camera image is cropped out of
-        the black side bars before publication. Three consecutive detections are
-        required so a transient black rotation frame cannot flip the OBS source.
+        The encoded H.264 dimensions can remain from the previous phone
+        orientation. Crop either black side bars (portrait inside landscape) or
+        black top/bottom bars (landscape inside portrait) before publication.
+        Three consecutive detections are required so a transient black rotation
+        frame cannot flip the OBS source.
         """
         size = (width, height)
         if size != self._aspect_source_size:
@@ -367,7 +437,10 @@ class ObsVideoBridge:
             self._aspect_candidate_hits = 0
 
         if height > width:
-            candidate = "portrait"
+            if self._looks_like_letterboxed_landscape_yuv(yuv, width, height):
+                candidate = "landscape_letterbox"
+            else:
+                candidate = "portrait"
         elif self._looks_like_letterboxed_portrait_yuv(yuv, width, height):
             candidate = "portrait_letterbox"
         else:
@@ -393,6 +466,19 @@ class ObsVideoBridge:
             if crop_x + crop_w > width:
                 crop_x = max(0, width - crop_w) & ~1
             return crop_x, 0, crop_w, height
+
+        if self._visible_mode == "landscape_letterbox":
+            # Symmetric inverse: e.g. a 720x1280 encoded portrait frame can
+            # contain a centered 720x405 landscape image. Crop top/bottom bars
+            # and keep even y/height for I420 chroma alignment.
+            crop_h = max(2, int(round(width * 9.0 / 16.0)))
+            crop_h &= ~1
+            crop_h = min(crop_h, height & ~1)
+            crop_y = max(0, (height - crop_h) // 2)
+            crop_y &= ~1
+            if crop_y + crop_h > height:
+                crop_y = max(0, height - crop_h) & ~1
+            return 0, crop_y, width, crop_h
 
         return 0, 0, width, height
 

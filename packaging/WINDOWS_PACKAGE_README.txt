@@ -1,24 +1,13 @@
-CamDroid Windows v0.6.0
-=======================
+CamDroid Windows packaging
 
-Este pacote e portatil e auto-contido para o usuario final.
-Ele inclui o CamDroid Host empacotado com seu runtime e o plugin CamDroid Audio do OBS.
+The public Windows distribution path changed in v0.6.2.
 
-INSTALAR
-1. Feche o OBS Studio.
-2. Clique com o botao direito em Install-CamDroid.ps1 e execute com PowerShell.
-   O script solicitara permissao de administrador porque instala o plugin em ProgramData.
-3. Abra CamDroid pelo Menu Iniciar.
-4. No OBS: Fontes -> + -> CamDroid Audio.
+OFFICIAL END-USER PACKAGE:
+  release\CamDroid-Setup-v0.6.2.exe
 
-USO
-- No Android, inicie o CamDroid e habilite o microfone.
-- No host Windows, conecte ao endereco RTSP exibido pelo celular.
-- Deixe "Enviar OBS: ON" e "Monitor PC: OFF" para evitar microfonia.
+Build it with:
+  packaging\build_installer.ps1
 
-REMOVER
-Execute Uninstall-CamDroid.ps1.
-
-OBSERVACAO
-CMake, Visual Studio, Python e PyAV sao necessarios apenas na maquina de desenvolvimento
-para gerar este pacote. Eles nao precisam ser instalados pelo usuario final.
+The older portable ZIP + Install-CamDroid.ps1 / Uninstall-CamDroid.ps1 flow is
+kept only for development/legacy use and should not be presented as the normal
+installation path for end users.

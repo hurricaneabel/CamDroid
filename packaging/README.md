@@ -1,41 +1,65 @@
-# CamDroid packaging — v0.6.0
+# CamDroid packaging — v0.6.2
 
-Esta etapa muda somente o branding e o empacotamento. O caminho Camera2/Samsung que foi validado em 60 FPS permanece intacto.
+The official public release route is:
 
-## Nome publico
+- **Android:** signed release APK generated with the private release keystore kept outside the repository.
+- **Windows:** `CamDroid-Setup-v0.6.2.exe` generated with Inno Setup 6.
 
-O produto passa a ser exibido como **CamDroid** no Android e no host Windows. A fonte atual de audio no OBS passa a se chamar **CamDroid Audio**.
+The previous portable ZIP + PowerShell install flow is retained only as development/legacy material and is **not** the recommended end-user distribution.
 
-Por seguranca, o `applicationId`/namespace Android continua `com.wificamobs.app`. Essa identificacao interna nao aparece para o usuario e foi mantida para nao introduzir uma variavel desnecessaria no pipeline Samsung 60 FPS ja validado.
+## Windows official release
 
-Da mesma forma, o ID interno da fonte OBS e o magic do protocolo local permanecem os mesmos para manter compatibilidade com cenas OBS e com o Audio Bridge existente.
-
-## Android
-
-No PowerShell, na raiz do repositorio:
+Build the Host:
 
 ```powershell
-.\packaging\build_android_package.ps1 -Clean
+cd windows\receiver
+.\build_exe.ps1
 ```
 
-Saida:
-
-```text
-release\CamDroid-Android-v0.6.0-debug.apk
-```
-
-O APK debug e instalavel e adequado ao nosso ciclo atual de testes. A assinatura release definitiva deve ser criada somente antes da distribuicao publica.
-
-## Windows
+Build the native OBS plugin when needed:
 
 ```powershell
-.\packaging\build_windows_package.ps1 -Clean -RebuildPlugin
+cd obs-plugin
+.\build_windows.ps1 -Clean
 ```
 
-Saida:
+Build the installer:
+
+```powershell
+cd packaging
+.\build_installer.ps1
+```
+
+The installer script automatically looks for Inno Setup 6 in common system locations and in the per-user Winget location under `%LOCALAPPDATA%\Programs`.
+
+Outputs:
 
 ```text
-release\CamDroid-Windows-v0.6.0-portable.zip
+release\CamDroid-Setup-v0.6.2.exe
+release\CamDroid-Setup-v0.6.2-SHA256.txt
 ```
 
-O ZIP final contem o host PyInstaller e `camdroid-audio.dll`; o usuario final nao precisa instalar Python, CMake ou Visual Studio.
+The Setup installs the Host/runtime, native OBS plugin, Start Menu shortcut, optional Desktop shortcut and uninstaller.
+
+## Android public release
+
+The internal Android application ID remains:
+
+```text
+com.wificamobs.app
+```
+
+This is intentional to avoid changing the already validated camera pipeline identity.
+
+The release keystore and passwords must remain outside Git. Do not commit:
+
+```text
+*.jks
+*.keystore
+key.properties
+keystore.properties
+```
+
+For the public v0.6.2 APK, use Android Studio **Build → Generate Signed App Bundle or APK → APK** and select the `release` variant.
+
+`build_android_package.ps1` may still be used for development/debug packaging, but it is not the source of the signed public APK.

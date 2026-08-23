@@ -40,6 +40,27 @@ SETTINGS_PATH = Path.home() / ".camdroid_receiver.json"
 LEGACY_SETTINGS_PATH = Path.home() / ".wifi_cam_obs_receiver.json"
 
 
+def _resource_path(relative_path: str) -> Path:
+    """Return a bundled PyInstaller resource path or the source-tree path."""
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    if bundle_root:
+        return Path(bundle_root) / relative_path
+    return Path(__file__).resolve().parent / relative_path
+
+
+def _set_windows_app_identity() -> None:
+    """Give the packaged host a stable Windows taskbar identity."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "CamDroid.Host"
+        )
+    except Exception:
+        pass
+
+
 @dataclass
 class RuntimeStats:
     decoded_frames: int = 0
@@ -396,6 +417,20 @@ class UnifiedReceiverWindow:
             resizable=True,
             vsync=False,
         )
+
+        # Use native-sized Windows icons. Supplying multiple sizes prevents
+        # Windows from shrinking a large 1024px image into a nearly invisible
+        # 16px title-bar icon.
+        self._app_icons = []
+        try:
+            for icon_size in (16, 32, 48, 64):
+                icon_path = _resource_path(f"assets/CamDroid-{icon_size}.png")
+                if icon_path.exists():
+                    self._app_icons.append(pyglet.image.load(str(icon_path)))
+            if self._app_icons:
+                self.window.set_icon(*self._app_icons)
+        except Exception:
+            self._app_icons = []
         # A janela acompanha a orientação do vídeo. Um mínimo quadrado/baixo evita
         # que a restrição antiga 720x405 impeça o formato 9:16 no modo retrato.
         self.window.set_minimum_size(360, 360)
@@ -649,6 +684,82 @@ class UnifiedReceiverWindow:
                 dark += 1
         return dark >= 8
 
+    @staticmethod
+    def _row_is_black(raw_rgb: bytes, width: int, height: int, stride: int, y: int) -> bool:
+        """Return True when a sampled RGB row is effectively a uniform black bar."""
+        if not raw_rgb or width <= 0 or height <= 0 or stride < width * 3:
+            return False
+        y = max(0, min(height - 1, int(y)))
+        samples = (0.08, 0.18, 0.30, 0.42, 0.50, 0.58, 0.70, 0.82, 0.92)
+        dark = 0
+        valid = 0
+        for fx in samples:
+            x = min(width - 1, max(0, int(width * fx)))
+            off = y * stride + x * 3
+            if off + 2 >= len(raw_rgb):
+                continue
+            valid += 1
+            r = raw_rgb[off]
+            g = raw_rgb[off + 1]
+            b = raw_rgb[off + 2]
+            if max(r, g, b) <= 12 and (r + g + b) <= 24:
+                dark += 1
+        return valid >= 8 and dark >= 8
+
+    @classmethod
+    def _looks_like_letterboxed_landscape(
+        cls, raw_rgb: bytes, width: int, height: int, stride: int
+    ) -> bool:
+        """Detect a centered 16:9 landscape image inside a portrait frame.
+
+        Some Camera2 rotation paths keep the encoded stream at 720x1280/1080x1920
+        after rotating the phone back to landscape. The actual landscape image is
+        then centered vertically with black bars above and below.
+        """
+        if height <= width or width <= 0:
+            return False
+
+        expected_content_h = int(round(width * 9.0 / 16.0))
+        if expected_content_h <= 0 or expected_content_h >= height:
+            return False
+
+        expected_top = (height - expected_content_h) // 2
+        expected_bottom = expected_top + expected_content_h - 1
+        margin = max(8, height // 100)
+
+        top_probes = (
+            margin,
+            max(margin, expected_top // 2),
+            max(margin, expected_top - margin),
+        )
+        bottom_probes = (
+            min(height - 1 - margin, expected_bottom + margin),
+            min(height - 1 - margin, (expected_bottom + height) // 2),
+            height - 1 - margin,
+        )
+
+        top_black = sum(
+            cls._row_is_black(raw_rgb, width, height, stride, y)
+            for y in top_probes
+        )
+        bottom_black = sum(
+            cls._row_is_black(raw_rgb, width, height, stride, y)
+            for y in bottom_probes
+        )
+        if top_black < 2 or bottom_black < 2:
+            return False
+
+        content_probes = (
+            expected_top + max(2, margin),
+            height // 2,
+            expected_bottom - max(2, margin),
+        )
+        active = sum(
+            not cls._row_is_black(raw_rgb, width, height, stride, y)
+            for y in content_probes
+        )
+        return active >= 1
+
     @classmethod
     def _looks_like_letterboxed_portrait(
         cls, raw_rgb: bytes, width: int, height: int, stride: int
@@ -740,10 +851,11 @@ class UnifiedReceiverWindow:
     ) -> None:
         """Follow the *visible* camera orientation, not just encoded dimensions.
 
-        Some Android rotations keep the H.264 stream at 16:9 and letterbox a 9:16
-        image inside it. The previous patch only looked at width/height, so it could
-        never react to that case. This probe detects those side bars and crops them
-        for the local preview only. OBS/shared-memory video remains untouched.
+        Some Android rotations keep the encoded dimensions from the previous
+        orientation. This can produce either a 9:16 image inside a 16:9 frame
+        (black side bars) or a 16:9 image inside a 9:16 frame (black top/bottom
+        bars). Detect the visible picture in both directions and crop only the bars
+        for the local preview. OBS uses the matching logic in video_bridge.py.
         """
         if video_w <= 0 or video_h <= 0:
             return
@@ -753,7 +865,10 @@ class UnifiedReceiverWindow:
         self._aspect_probe_last = now
 
         if video_h > video_w:
-            candidate = "portrait"
+            if self._looks_like_letterboxed_landscape(raw_rgb, video_w, video_h, line_size):
+                candidate = "landscape_letterbox"
+            else:
+                candidate = "portrait"
         elif self._looks_like_letterboxed_portrait(raw_rgb, video_w, video_h, line_size):
             candidate = "portrait_letterbox"
         else:
@@ -775,6 +890,11 @@ class UnifiedReceiverWindow:
             crop_w = max(1, int(round(video_h * 9.0 / 16.0)))
             crop_x = max(0, (video_w - crop_w) // 2)
             self._apply_preview_geometry("portrait", crop_x, 0, crop_w, crop_h)
+        elif candidate == "landscape_letterbox":
+            crop_w = video_w
+            crop_h = max(1, int(round(video_w * 9.0 / 16.0)))
+            crop_y = max(0, (video_h - crop_h) // 2)
+            self._apply_preview_geometry("landscape", 0, crop_y, crop_w, crop_h)
         elif candidate == "portrait":
             self._apply_preview_geometry("portrait", 0, 0, video_w, video_h)
         else:
@@ -1082,6 +1202,7 @@ class UnifiedReceiverWindow:
         return None
 
 def main() -> int:
+    _set_windows_app_identity()
     if pyglet is None:
         print("pyglet não instalado. Execute o script de setup do seu sistema.", file=sys.stderr)
         return 2

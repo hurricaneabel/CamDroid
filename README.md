@@ -2,13 +2,15 @@
 
 CamDroid is an open-source Android webcam project that sends a phone camera and optional microphone audio to a PC over the local network, with a native OBS Studio source for direct video + audio capture.
 
-Current development checkpoint: **V0.6.1 — native OBS video + audio**, based on the physically validated Samsung 60 FPS camera path from V0.5.16/V0.5.17.
+Current release checkpoint: **v0.6.2 — Android + Windows release packaging, native OBS video/audio and robust orientation handling**.
+
+> **Compatibility:** CamDroid is designed for broad 30 FPS compatibility on Camera2-compatible Android devices. Native 60 FPS depends on capabilities and vendor controls exposed by the manufacturer to third-party Camera2 apps and cannot be guaranteed on every device.
 
 ## Current features
 
 - Android camera preview with portrait/landscape rotation handling.
 - 720p and 1080p streaming.
-- 30 FPS and 60 FPS modes.
+- 30 FPS and native 60 FPS modes on supported devices.
 - H.264 video over RTSP/TCP.
 - Optional AAC microphone audio.
 - Camera switching, tap-to-focus and press/hold focus.
@@ -17,8 +19,9 @@ Current development checkpoint: **V0.6.1 — native OBS video + audio**, based o
 - Native OBS Studio source named **CamDroid** with direct video + audio.
 - Local audio bridge: PCM 48 kHz stereo s16 over localhost UDP.
 - Local video bridge: I420 frames over shared memory.
-- Automatic portrait handling in the receiver and OBS bridge when the encoded stream remains 16:9 with pillarbox bars.
+- Automatic crop of black bars when Android keeps the encoded dimensions from the previous orientation.
 - Native Samsung 60 FPS path that avoids the blur observed with the old constrained-high-speed 120→60 approach.
+- Windows installer that deploys the CamDroid Host, bundled runtime and native OBS plugin.
 
 ## Architecture
 
@@ -44,11 +47,18 @@ The native OBS path does not use Window Capture and does not require a virtual a
 
 ## Portrait / landscape behavior
 
-On the tested Android pipeline, portrait can still arrive as a 16:9 H.264 frame with the 9:16 camera image centered between black side bars. The receiver detects this case and crops the pillarbox area for its local preview and for the OBS shared-memory bridge. OBS therefore receives a real portrait frame while landscape remains 16:9.
+Some Android Camera2 rotation paths keep the H.264 encoded dimensions from the previous orientation.
 
-This handling is intentionally kept on the PC side so the already validated Android rotation and Samsung 60 FPS camera path do not need to be changed.
+CamDroid handles both cases on the PC side:
 
-## Samsung 60 FPS camera path
+- portrait picture inside a landscape frame, with black side bars;
+- landscape picture inside a portrait frame, with black bars above and below.
+
+The receiver detects the visible picture, crops only the black bars for its preview and applies the corresponding crop before publishing I420 frames to the OBS shared-memory bridge. OBS therefore receives the real visible aspect ratio in both orientations.
+
+This handling intentionally stays on the PC side so the validated Android rotation and native 60 FPS camera path do not need to be changed.
+
+## Samsung native 60 FPS camera path
 
 On supported Samsung devices, the validated 60 FPS path uses a **NORMAL Camera2 recording session** rather than the generic constrained-high-speed 120→60 path.
 
@@ -63,11 +73,50 @@ The working path keeps these pieces together:
 - Session AE range `[15,60]`.
 - Repeating request AE range `[60,60]`.
 
-This was physically validated on Samsung hardware with front and rear cameras at 720p60 and 1080p60, without the blur from the previous constrained-high-speed path.
+This path was physically validated on supported Samsung hardware with front/rear cameras at 720p60 and 1080p60 without the blur produced by the previous constrained-high-speed approach.
+
+60 FPS is still manufacturer/HAL dependent. A phone may offer 60 FPS in its stock camera while not exposing the same capability to third-party Camera2 applications.
 
 See [`docs/CAMERA_60FPS_SAMSUNG.md`](docs/CAMERA_60FPS_SAMSUNG.md) for the technical record.
 
-## Android setup
+## End-user installation
+
+### Android
+
+Public release APKs are distributed through the GitHub Releases page.
+
+The Android application keeps the internal application ID `com.wificamobs.app` for compatibility with the validated camera pipeline.
+
+Release signing material is intentionally **not** stored in the repository.
+
+### Windows
+
+For end users, use:
+
+```text
+CamDroid-Setup-v0.6.2.exe
+```
+
+The installer deploys:
+
+- CamDroid Host and bundled runtime to `Program Files\CamDroid`;
+- the native OBS plugin to `ProgramData\obs-studio\plugins\camdroid-audio`;
+- a Start Menu shortcut;
+- an optional Desktop shortcut;
+- an uninstaller.
+
+Normal use after installation:
+
+1. Open **CamDroid** on the PC.
+2. Start streaming from the Android app.
+3. Open OBS Studio.
+4. Add a source: **CamDroid**.
+
+No Python, CMake, Visual Studio, PowerShell install script, Window Capture or virtual audio cable is required by the end user.
+
+## Development setup
+
+### Android
 
 Requirements:
 
@@ -78,13 +127,9 @@ Requirements:
 
 Open the repository root in Android Studio, let Gradle Sync finish, connect the phone with USB debugging enabled, and press **Run**.
 
-`local.properties`, `.gradle/`, `.idea/` and build outputs are intentionally excluded from the repository.
+`local.properties`, `.gradle/`, `.idea/`, signing material and build outputs are intentionally excluded from the repository.
 
-## Receiver setup
-
-The receiver lives in `windows/receiver` and is shared by Windows/Linux.
-
-### Windows
+### Receiver — Windows
 
 ```powershell
 cd windows\receiver
@@ -92,7 +137,7 @@ cd windows\receiver
 .\run_receiver.bat
 ```
 
-### Linux
+### Receiver — Linux
 
 ```bash
 cd windows/receiver
@@ -102,9 +147,11 @@ cd windows/receiver
 
 Python dependencies are listed in `windows/receiver/requirements.txt`.
 
-## Native OBS plugin — Windows
+The Linux source path exists, but the native Linux OBS release package should be considered experimental until it is physically validated on real Linux hardware.
 
-Development build requirements:
+## Native OBS plugin — Windows development build
+
+Requirements:
 
 - Visual Studio 2022 or 2026 with Desktop development with C++
 - Windows 10/11 SDK
@@ -121,13 +168,37 @@ The build script recreates `obs-plugin/.build-bootstrap/` locally. That director
 
 See [`obs-plugin/README.md`](obs-plugin/README.md) for plugin details.
 
+## Windows release build
+
+The official Windows release route uses Inno Setup 6:
+
+```powershell
+cd windows\receiver
+.\build_exe.ps1
+
+cd ..\..\obs-plugin
+.\build_windows.ps1
+
+cd ..\packaging
+.\build_installer.ps1
+```
+
+Output:
+
+```text
+release\CamDroid-Setup-v0.6.2.exe
+release\CamDroid-Setup-v0.6.2-SHA256.txt
+```
+
+See [`packaging/README_RELEASE_V0.6.2.md`](packaging/README_RELEASE_V0.6.2.md).
+
 ## Repository layout
 
 ```text
 app/                       Android app
 windows/receiver/          Windows/Linux receiver and bridges
 obs-plugin/                Native OBS source plugin
-packaging/                 Development packaging scripts
+packaging/                 Build and release packaging scripts
 docs/                      Current technical documentation
 docs/history/              Development / investigation checkpoints
 gradle/                    Gradle wrapper metadata
@@ -143,7 +214,7 @@ python -m unittest discover -s windows/receiver/tests -v
 
 ## Open-source stack
 
-The project uses open-source components including Android SDK / Camera2, RootEncoder, RTSP-Server, PyAV, Pyglet, sounddevice/PortAudio and OBS Studio APIs.
+The project uses open-source components including Android SDK / Camera2, RootEncoder, RTSP-Server, PyAV, Pyglet, sounddevice/PortAudio, OBS Studio APIs and Inno Setup.
 
 See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for project notices.
 
