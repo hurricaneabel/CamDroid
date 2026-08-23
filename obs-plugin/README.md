@@ -1,0 +1,50 @@
+# CamDroid — V0.6.1 direct video + audio
+
+Plugin nativo para OBS Studio. A mesma source **CamDroid** recebe:
+
+- áudio PCM pelo bridge UDP local `127.0.0.1:44560`;
+- vídeo I420 por shared memory local `CamDroidVideoV1`;
+- timestamps derivados dos PTS do RTSP quando disponíveis.
+
+O ID interno antigo da source (`wifi_cam_obs_audio`) foi preservado para que cenas criadas na V0.6.0B continuem reconhecendo a fonte.
+
+## Importante sobre rotação
+
+Esta fase **não altera nada no Android nem na lógica de rotação/câmera Samsung**. O plugin usa exatamente `width` e `height` do frame já decodificado pelo receiver. Se o stream muda de landscape para portrait, o próximo frame entregue ao OBS já leva as novas dimensões.
+
+## Build Windows
+
+Requisitos locais:
+
+- Visual Studio 2022 ou Visual Studio 2026 com **Desktop development with C++**;
+- Windows 10/11 SDK;
+- CMake 3.28+;
+- internet na primeira compilação.
+
+```powershell
+cd <caminho-do-repositorio>\obs-plugin
+.\build_windows.ps1 -Clean
+```
+
+O binário continua se chamando `camdroid-audio.dll` nesta fase para não criar resíduos/duplicatas de plugin durante a migração. A source visível no OBS passa a se chamar apenas **CamDroid**.
+
+Depois, com o OBS fechado:
+
+```powershell
+.\install_windows.ps1
+```
+
+## Teste
+
+1. Feche `run_audio_probe.bat` e `run_video_probe.bat` antes de abrir a source no OBS.
+2. Recompile e reinstale o plugin.
+3. Abra o OBS.
+4. Se você já tinha `CamDroid Audio` na cena, ela deve reaparecer como **CamDroid** e agora ter vídeo + áudio.
+5. Se necessário, remova a antiga **Captura de janela** e adicione `+ -> CamDroid`.
+6. Abra o CamDroid Host e conecte ao celular.
+
+O resultado esperado é vídeo direto no canvas + áudio no Mixer, sem capturar a janela do receiver e sem efeito de espelho infinito.
+
+## Diagnóstico
+
+O log do OBS usa o prefixo `[CamDroid]` e mostra separadamente áudio e vídeo. O receiver também possui `run_video_probe.bat` para validar somente a shared memory antes do OBS.

@@ -1,0 +1,74 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from threading import Lock
+from time import monotonic
+from typing import Any, Optional, Tuple
+from urllib.parse import urlparse
+
+
+@dataclass(frozen=True)
+class ReceiverConfig:
+    rtsp_url: str
+
+    @property
+    def normalized_url(self) -> str:
+        value = self.rtsp_url.strip()
+        if value and not value.lower().startswith("rtsp://"):
+            value = "rtsp://" + value
+        return value
+
+    def validate(self) -> None:
+        url = self.normalized_url
+        parsed = urlparse(url)
+        if parsed.scheme.lower() != "rtsp" or not parsed.hostname:
+            raise ValueError("URL RTSP inválida. Exemplo: rtsp://192.168.0.5:8554/")
+        if parsed.port is not None and not 1 <= parsed.port <= 65535:
+            raise ValueError("Porta RTSP inválida")
+
+    @property
+    def ffmpeg_options(self) -> dict[str, str]:
+        return {
+            "rtsp_transport": "tcp",
+            "fflags": "nobuffer",
+            "flags": "low_delay",
+            "max_delay": "0",
+            "reorder_queue_size": "0",
+            "probesize": "32768",
+            "analyzeduration": "100000",
+            "buffer_size": "262144",
+        }
+
+
+class LatestFrameSlot:
+    """Single-frame handoff: freshness wins over completeness."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._frame: Optional[Any] = None
+        self._seq = 0
+        self._decoded_at = 0.0
+        self._last_taken_seq = 0
+        self._overwritten_total = 0
+
+    def publish(self, frame: Any) -> int:
+        now = monotonic()
+        with self._lock:
+            if self._seq > self._last_taken_seq:
+                self._overwritten_total += 1
+            self._seq += 1
+            self._frame = frame
+            self._decoded_at = now
+            return self._seq
+
+    def take_if_new(self, after_seq: int) -> Optional[Tuple[int, Any, float, int]]:
+        with self._lock:
+            if self._frame is None or self._seq <= after_seq:
+                return None
+            self._last_taken_seq = self._seq
+            return self._seq, self._frame, self._decoded_at, self._overwritten_total
+
+    @property
+    def overwritten_total(self) -> int:
+        with self._lock:
+            return self._overwritten_total

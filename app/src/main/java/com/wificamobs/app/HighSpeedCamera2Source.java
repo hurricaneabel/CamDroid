@@ -1,0 +1,1046 @@
+package com.wificamobs.app;
+
+import android.annotation.SuppressLint;
+import android.content.Context;
+import android.graphics.SurfaceTexture;
+import android.graphics.Rect;
+import android.hardware.camera2.CameraCaptureSession;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession;
+import android.hardware.camera2.CameraDevice;
+import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.CaptureResult;
+import android.hardware.camera2.params.StreamConfigurationMap;
+import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.SessionConfiguration;
+import android.hardware.camera2.params.MeteringRectangle;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Build;
+import android.util.Log;
+import android.util.Range;
+import android.util.Size;
+import android.view.Surface;
+
+import dalvik.system.PathClassLoader;
+
+import com.pedro.encoder.input.sources.video.VideoSource;
+
+import java.lang.reflect.Method;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.Executor;
+
+/**
+ * Camera2 source used by the 60 FPS StreamBase path.
+ *
+ * On supported Samsung devices the preferred path is a NORMAL Camera2 recording session
+ * with the vendor video metadata required to select the native VIDEO_60FPS sensor mode.
+ * If that path cannot be created, the source falls back to the previously validated
+ * constrained-high-speed pipeline. Focus and metering are shared by both paths.
+ */
+public final class HighSpeedCamera2Source extends VideoSource {
+
+    private static final String TAG = "WiFiCamCamera";
+
+    private final Context context;
+    private final CameraManager cameraManager;
+    private final AtomicInteger generation = new AtomicInteger(0);
+    private final AtomicInteger focusSequence = new AtomicInteger(0);
+
+    private volatile String cameraId;
+    private volatile boolean running = false;
+    private volatile String lastError = null;
+
+    private int sourceWidth;
+    private int sourceHeight;
+    private Range<Integer> selectedRange;
+    private Range<Integer> fallbackHighSpeedRange;
+    private int sourceRotation;
+    private Rect activeArray;
+    private int maxRegionsAf = 0;
+    private int maxRegionsAe = 0;
+    private float minimumFocusDistance = 0f;
+    private int[] availableAfModes = new int[0];
+    private volatile MeteringRectangle focusRegion;
+    private volatile Rect meteringCrop;
+    private volatile int focusLockIssuedToken = -1;
+    private volatile String lastFocusMessage = "Toque para focar • segure para AF insistente";
+
+    // Samsung native 60 FPS path. The stock Camera app uses a NORMAL Camera2 session and
+    // private video parameters; the repeating request is kept at [60,60] for webcam use.
+    private static final Range<Integer> SAMSUNG_NATIVE_60_AE_RANGE = new Range<>(60, 60);
+    // Samsung marks its recording output with streamUseCase=0x410000 (RECORD).
+    private static final long SAMSUNG_STREAM_USE_CASE_RECORD = 0x410000L;
+    private static final String SAMSUNG_NATIVE_60_PARAMS =
+            "first-entrance=false;"
+                    + "samsungcamera=true;"
+                    + "factorytest=false;"
+                    + "shootingmode=3;"
+                    + "recording-fps=60;"
+                    + "sw-vdis=false;"
+                    + "video-beautyface=false;"
+                    + "vtmode=0;"
+                    + "operation_mode=none;"
+                    + "ssm_shot_mode=0;"
+                    + "recording_dr_mode=sdr;"
+                    + "sw-super_vdis=false;"
+                    + "stream_type=0;";
+
+    // Critical: the helper string alone is not enough for a third-party package. These vendor
+    // keys must be present in the session parameters before configureStreams and kept on the
+    // repeating request, otherwise Samsung may select a 30 FPS sensor pipeline.
+    private static final String SAMSUNG_KEY_SHOOTING_MODE =
+            "samsung.android.control.shootingMode";
+    private static final String SAMSUNG_KEY_RECORDING_MAX_FPS =
+            "samsung.android.control.recordingMaxFps";
+    private static final String SAMSUNG_KEY_RECORDING_MIN_FPS =
+            "samsung.android.control.recordingMinFps";
+    private static final Range<Integer> SAMSUNG_STOCK_SESSION_AE_RANGE = new Range<>(15, 60);
+
+    private HandlerThread cameraThread;
+    private Handler cameraHandler;
+    private CameraDevice cameraDevice;
+    private CameraConstrainedHighSpeedCaptureSession session;
+    private CameraCaptureSession nativeSession;
+    private volatile boolean samsungNative60Active = false;
+    private volatile boolean forceLegacyNextOpen = false;
+    private Surface cameraSurface;
+    private SurfaceTexture inputTexture;
+
+    public HighSpeedCamera2Source(Context context, String cameraId) {
+        this.context = context.getApplicationContext();
+        this.cameraManager = (CameraManager) this.context.getSystemService(Context.CAMERA_SERVICE);
+        this.cameraId = cameraId;
+    }
+
+    public String getCameraId() {
+        return cameraId;
+    }
+
+    public Range<Integer> getCaptureRange() {
+        return selectedRange;
+    }
+
+    public String getLastError() {
+        return lastError;
+    }
+
+    public String getLastFocusMessage() {
+        return lastFocusMessage;
+    }
+
+    public boolean isSamsungNative60Active() {
+        return samsungNative60Active;
+    }
+
+    @Override
+    protected boolean create(int width, int height, int fps, int rotation) {
+        sourceWidth = width;
+        sourceHeight = height;
+        sourceRotation = ((rotation % 360) + 360) % 360;
+        refreshCameraCharacteristics(cameraId);
+        fallbackHighSpeedRange = findHighSpeedRange(cameraId, new Size(width, height));
+        selectedRange = fallbackHighSpeedRange;
+        if (selectedRange == null) {
+            throw new IllegalArgumentException(
+                    "A câmera ID " + cameraId + " não expõe high-speed >=120 FPS em " + width + "x" + height
+            );
+        }
+        return true;
+    }
+
+    @Override
+    @SuppressLint("MissingPermission")
+    public synchronized void start(SurfaceTexture surfaceTexture) {
+        // StreamBase can call start() and attach the preview immediately afterwards. Camera2
+        // opens asynchronously, so mark the source as running *before* openCameraAsync() to
+        // avoid a second concurrent open while the first session is still configuring.
+        if (running) return;
+        running = true;
+        lastError = null;
+        samsungNative60Active = false;
+        forceLegacyNextOpen = false;
+        nativeSession = null;
+        selectedRange = fallbackHighSpeedRange;
+        inputTexture = surfaceTexture;
+        inputTexture.setDefaultBufferSize(sourceWidth, sourceHeight);
+        cameraSurface = new Surface(inputTexture);
+        ensureThread();
+        openCameraAsync(generation.incrementAndGet());
+    }
+
+    /** Switch physical/logical camera without touching RootEncoder or the RTSP server. */
+    public synchronized void switchCamera(String newCameraId) {
+        if (newCameraId == null || newCameraId.equals(cameraId)) return;
+        Range<Integer> range = findHighSpeedRange(newCameraId, new Size(sourceWidth, sourceHeight));
+        if (range == null) {
+            throw new IllegalArgumentException(
+                    "A câmera ID " + newCameraId + " não suporta high-speed >=120 FPS em " + sourceWidth + "x" + sourceHeight
+            );
+        }
+        cameraId = newCameraId;
+        refreshCameraCharacteristics(newCameraId);
+        fallbackHighSpeedRange = range;
+        selectedRange = range;
+        focusSequence.incrementAndGet();
+        focusRegion = null;
+        meteringCrop = null;
+        focusLockIssuedToken = -1;
+        lastFocusMessage = "Toque para focar • segure para AF insistente";
+        lastError = null;
+        samsungNative60Active = false;
+        forceLegacyNextOpen = false;
+        nativeSession = null;
+        if (inputTexture != null) {
+            running = true;
+            int token = generation.incrementAndGet();
+            closeCameraObjects(false);
+            ensureThread();
+            openCameraAsync(token);
+        }
+    }
+
+    @Override
+    public synchronized void stop() {
+        generation.incrementAndGet();
+        focusSequence.incrementAndGet();
+        focusLockIssuedToken = -1;
+        running = false;
+        samsungNative60Active = false;
+        forceLegacyNextOpen = false;
+        closeCameraObjects(true);
+        inputTexture = null;
+    }
+
+    @Override
+    public synchronized void release() {
+        stop();
+    }
+
+    @Override
+    public boolean isRunning() {
+        return running;
+    }
+
+    private void ensureThread() {
+        if (cameraThread != null) return;
+        cameraThread = new HandlerThread("wifi-cam-high-speed-source");
+        cameraThread.start();
+        cameraHandler = new Handler(cameraThread.getLooper());
+    }
+
+    @SuppressLint("MissingPermission")
+    private void openCameraAsync(final int token) {
+        try {
+            cameraManager.openCamera(cameraId, new CameraDevice.StateCallback() {
+                @Override
+                public void onOpened(CameraDevice camera) {
+                    if (token != generation.get()) {
+                        camera.close();
+                        return;
+                    }
+                    cameraDevice = camera;
+
+                    boolean legacyOnly = forceLegacyNextOpen;
+                    forceLegacyNextOpen = false;
+                    if (!legacyOnly && tryCreateSamsungNative60Session(token)) {
+                        return;
+                    }
+                    createSession(token);
+                }
+
+                @Override
+                public void onDisconnected(CameraDevice camera) {
+                    camera.close();
+                    if (token == generation.get()) {
+                        running = false;
+                        lastError = "Camera2 high-speed desconectada";
+                    }
+                }
+
+                @Override
+                public void onError(CameraDevice camera, int error) {
+                    camera.close();
+                    if (token == generation.get()) {
+                        running = false;
+                        lastError = "Camera2 high-speed onError=" + error;
+                    }
+                }
+            }, cameraHandler);
+        } catch (Throwable t) {
+            running = false;
+            lastError = safeMessage(t);
+            throw new IllegalStateException("Falha ao abrir high-speed: " + lastError, t);
+        }
+    }
+
+    private void createSession(final int token) {
+        samsungNative60Active = false;
+        nativeSession = null;
+        selectedRange = fallbackHighSpeedRange;
+        createLegacyHighSpeedSession(token);
+    }
+
+    /**
+     * Try Samsung's native 60 FPS recording pipeline before using constrained high-speed.
+     */
+    private boolean tryCreateSamsungNative60Session(final int token) {
+        if (!"samsung".equalsIgnoreCase(Build.MANUFACTURER)) {
+            return false;
+        }
+
+        try {
+            PathClassLoader loader = new PathClassLoader(
+                    "/system/framework/scamera_sdk_util.jar", context.getClassLoader());
+            Class<?> helper = Class.forName(
+                    "com.samsung.android.sdk.camera.impl.internal.CustomInterfaceHelper",
+                    false,
+                    loader
+            );
+            Method method = helper.getMethod(
+                    "setSamsungParameter",
+                    CameraDevice.class,
+                    String.class
+            );
+            method.invoke(null, cameraDevice, SAMSUNG_NATIVE_60_PARAMS);
+        } catch (Throwable t) {
+            Log.w(TAG, "Samsung native 60 helper failed cameraId=" + cameraId
+                    + " error=" + t.getClass().getSimpleName() + ":" + safeMessage(t)
+                    + " -> fallback 120");
+            return false;
+        }
+
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                OutputConfiguration recordOutput = new OutputConfiguration(cameraSurface);
+                recordOutput.setStreamUseCase(SAMSUNG_STREAM_USE_CASE_RECORD);
+
+                Executor executor = command -> {
+                    Handler h = cameraHandler;
+                    if (h != null) h.post(command);
+                    else command.run();
+                };
+
+                SessionConfiguration config = new SessionConfiguration(
+                        SessionConfiguration.SESSION_REGULAR,
+                        Collections.singletonList(recordOutput),
+                        executor,
+                        buildSamsungNative60SessionCallback(token, true)
+                );
+
+                CaptureRequest sessionParams = buildSamsungNative60SessionParameters();
+                config.setSessionParameters(sessionParams);
+                cameraDevice.createCaptureSession(config);
+            } else {
+                createSamsungPlainNormalSession(token);
+            }
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "Samsung RECORD use case create failed cameraId=" + cameraId
+                    + " error=" + t.getClass().getSimpleName() + ":" + safeMessage(t)
+                    + " -> retry plain NORMAL");
+            try {
+                createSamsungPlainNormalSession(token);
+                return true;
+            } catch (Throwable plainError) {
+                Log.w(TAG, "Samsung plain NORMAL create failed cameraId=" + cameraId
+                        + " error=" + plainError.getClass().getSimpleName() + ":" + safeMessage(plainError)
+                        + " -> fallback 120");
+                return false;
+            }
+        }
+    }
+
+    private CameraCaptureSession.StateCallback buildSamsungNative60SessionCallback(
+            final int token,
+            final boolean recordUseCase
+    ) {
+        return new CameraCaptureSession.StateCallback() {
+            @Override
+            public void onConfigured(CameraCaptureSession configured) {
+                if (token != generation.get()) {
+                    configured.close();
+                    return;
+                }
+                nativeSession = configured;
+                samsungNative60Active = true;
+                session = null;
+                selectedRange = SAMSUNG_NATIVE_60_AE_RANGE;
+                Log.i(TAG, "Samsung native 60 active cameraId=" + cameraId
+                        + " session=NORMAL recordUseCase="
+                        + (recordUseCase ? "0x" + Long.toHexString(SAMSUNG_STREAM_USE_CASE_RECORD) : "default"));
+                startSamsungNative60Repeating(token);
+            }
+
+            @Override
+            public void onConfigureFailed(CameraCaptureSession failedSession) {
+                try { failedSession.close(); } catch (Throwable ignored) { }
+                if (token != generation.get()) return;
+
+                if (recordUseCase) {
+                    Log.w(TAG,
+                            "Samsung RECORD use case configure failed cameraId=" + cameraId
+                                    + " -> retry plain NORMAL");
+                    try {
+                        createSamsungPlainNormalSession(token);
+                    } catch (Throwable t) {
+                        fallbackFromSamsungNative60(
+                                token,
+                                "plain NORMAL retry failed " + t.getClass().getSimpleName()
+                                        + ":" + safeMessage(t)
+                        );
+                    }
+                } else {
+                    fallbackFromSamsungNative60(token, "plain normal-session configure failed");
+                }
+            }
+        };
+    }
+
+    private void createSamsungPlainNormalSession(final int token) throws Exception {
+        cameraDevice.createCaptureSession(
+                Collections.singletonList(cameraSurface),
+                buildSamsungNative60SessionCallback(token, false),
+                cameraHandler
+        );
+    }
+
+    private void startSamsungNative60Repeating(final int token) {
+        try {
+            CaptureRequest.Builder builder = buildBaseRequest(
+                    focusRegion,
+                    preferredHighSpeedAfMode(),
+                    CaptureRequest.CONTROL_AF_TRIGGER_IDLE
+            );
+            builder.set(CaptureRequest.CONTROL_CAPTURE_INTENT,
+                    CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD);
+            applySamsungNative60VendorKeys(builder, "repeating");
+            CaptureRequest request = builder.build();
+
+            nativeSession.setRepeatingRequest(request, null, cameraHandler);
+
+            if (token == generation.get()) {
+                running = true;
+                lastError = null;
+            }
+        } catch (Throwable t) {
+            fallbackFromSamsungNative60(
+                    token,
+                    "repeating failed " + t.getClass().getSimpleName() + ":" + safeMessage(t)
+            );
+        }
+    }
+
+    private CaptureRequest buildSamsungNative60SessionParameters() throws Exception {
+        CaptureRequest.Builder params = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+        params.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+        params.set(CaptureRequest.CONTROL_CAPTURE_INTENT,
+                CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD);
+        // Match stock during configureStreams. The repeating request becomes strict [60,60]
+        // only after the HAL has had a chance to choose Sensor:VIDEO_60FPS.
+        params.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, SAMSUNG_STOCK_SESSION_AE_RANGE);
+        applySamsungNative60VendorKeys(params, "session");
+        return params.build();
+    }
+
+    private void applySamsungNative60VendorKeys(CaptureRequest.Builder builder, String where) {
+        if (builder == null || Build.VERSION.SDK_INT < 29) return;
+        try {
+            CaptureRequest.Key<Integer> key = new CaptureRequest.Key<>(
+                    SAMSUNG_KEY_SHOOTING_MODE, Integer.class);
+            builder.set(key, 3);
+        } catch (Throwable t) {
+            Log.w(TAG, "Samsung vendor " + where + " shootingMode set FAILED="
+                    + t.getClass().getSimpleName() + ":" + safeMessage(t));
+        }
+        try {
+            CaptureRequest.Key<Integer> key = new CaptureRequest.Key<>(
+                    SAMSUNG_KEY_RECORDING_MIN_FPS, Integer.class);
+            builder.set(key, 15);
+        } catch (Throwable t) {
+            Log.w(TAG, "Samsung vendor " + where + " recordingMinFps set FAILED="
+                    + t.getClass().getSimpleName() + ":" + safeMessage(t));
+        }
+        try {
+            CaptureRequest.Key<Integer> key = new CaptureRequest.Key<>(
+                    SAMSUNG_KEY_RECORDING_MAX_FPS, Integer.class);
+            builder.set(key, 60);
+        } catch (Throwable t) {
+            Log.w(TAG, "Samsung vendor " + where + " recordingMaxFps set FAILED="
+                    + t.getClass().getSimpleName() + ":" + safeMessage(t));
+        }
+    }
+
+    private void fallbackFromSamsungNative60(final int token, String reason) {
+        if (token != generation.get()) return;
+        Log.w(TAG, "Samsung native 60 fallback cameraId=" + cameraId
+                + " reason=" + reason + " -> reopening legacy 120fps");
+
+        samsungNative60Active = false;
+        selectedRange = fallbackHighSpeedRange;
+
+        try {
+            if (nativeSession != null) {
+                try { nativeSession.stopRepeating(); } catch (Throwable ignored) { }
+                try { nativeSession.abortCaptures(); } catch (Throwable ignored) { }
+                nativeSession.close();
+            }
+        } catch (Throwable ignored) { }
+        nativeSession = null;
+
+        try { if (cameraDevice != null) cameraDevice.close(); } catch (Throwable ignored) { }
+        cameraDevice = null;
+
+        forceLegacyNextOpen = true;
+        Handler h = cameraHandler;
+        if (h != null) {
+            h.postDelayed(() -> {
+                if (token == generation.get() && running) {
+                    openCameraAsync(token);
+                }
+            }, 140L);
+        }
+    }
+
+    private void createLegacyHighSpeedSession(final int token) {
+        try {
+            cameraDevice.createConstrainedHighSpeedCaptureSession(
+                    Collections.singletonList(cameraSurface),
+                    buildHighSpeedSessionCallback(token),
+                    cameraHandler
+            );
+        } catch (Throwable t) {
+            running = false;
+            lastError = safeMessage(t);
+        }
+    }
+
+    private CameraCaptureSession.StateCallback buildHighSpeedSessionCallback(final int token) {
+        return new CameraCaptureSession.StateCallback() {
+            @Override
+            public void onConfigured(CameraCaptureSession configured) {
+                if (token != generation.get()) {
+                    configured.close();
+                    return;
+                }
+                if (!(configured instanceof CameraConstrainedHighSpeedCaptureSession)) {
+                    configured.close();
+                    running = false;
+                    lastError = "Android não retornou CameraConstrainedHighSpeedCaptureSession";
+                    return;
+                }
+                session = (CameraConstrainedHighSpeedCaptureSession) configured;
+                startBurst(token);
+            }
+
+            @Override
+            public void onConfigureFailed(CameraCaptureSession failedSession) {
+                try { failedSession.close(); } catch (Throwable ignored) { }
+                if (token != generation.get()) return;
+                running = false;
+                lastError = "Falha ao configurar sessão Camera2 high-speed";
+            }
+        };
+    }
+
+    private void startBurst(int token) {
+        try {
+            CaptureRequest.Builder builder = buildBaseRequest(focusRegion, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+            List<CaptureRequest> burst = session.createHighSpeedRequestList(builder.build());
+            session.setRepeatingBurst(burst, null, cameraHandler);
+            if (token == generation.get()) {
+                running = true;
+                lastError = null;
+            }
+        } catch (Throwable t) {
+            running = false;
+            lastError = safeMessage(t);
+        }
+    }
+
+    /**
+     * Focus control for the constrained-high-speed source.
+     *
+     * Android's constrained high-speed pipeline may override AF mode to CONTINUOUS_VIDEO even if
+     * the request asks for AUTO.  AF regions and AF_TRIGGER remain supported, so the reliable
+     * sequence is: cancel -> install the metering region in CONTINUOUS_VIDEO -> let passive AF
+     * converge -> trigger START to lock the current result.
+     *
+     * A short tap uses a quick settle window. A long press uses a longer settle window and one
+     * retry before giving up; this more closely matches the deliberate "press and hold" behavior
+     * users expect from the Samsung camera UI for difficult/near subjects.
+     */
+    public synchronized boolean tapToFocus(float normalizedX, float normalizedY) {
+        return requestFocus(normalizedX, normalizedY, false);
+    }
+
+    public synchronized boolean longPressToFocus(float normalizedX, float normalizedY) {
+        return requestFocus(normalizedX, normalizedY, true);
+    }
+
+    private synchronized boolean requestFocus(float normalizedX, float normalizedY, boolean deliberate) {
+        if (!running || (session == null && nativeSession == null)
+                || cameraDevice == null || cameraHandler == null) {
+            lastFocusMessage = "Foco indisponível enquanto a câmera abre";
+            return false;
+        }
+        if (activeArray == null || maxRegionsAf <= 0 || minimumFocusDistance <= 0f) {
+            lastFocusMessage = "Esta lente não expõe foco por região no Camera2";
+            return false;
+        }
+        if (!supportsAfMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                && !supportsAfMode(CaptureRequest.CONTROL_AF_MODE_AUTO)) {
+            lastFocusMessage = "Esta lente não expõe autofocus utilizável";
+            return false;
+        }
+
+        final MeteringRectangle region = buildMeteringRegion(normalizedX, normalizedY);
+        focusRegion = region;
+        final int cameraToken = generation.get();
+        final int focusToken = focusSequence.incrementAndGet();
+        focusLockIssuedToken = -1;
+        cameraHandler.post(() -> beginMeteredFocus(cameraToken, focusToken, region, deliberate, 0));
+        lastFocusMessage = deliberate
+                ? "AF insistente: procurando e travando no ponto…"
+                : "Focando no ponto tocado…";
+        return true;
+    }
+
+    private void beginMeteredFocus(
+            int cameraToken,
+            int focusToken,
+            MeteringRectangle region,
+            boolean deliberate,
+            int attempt
+    ) {
+        if (!isFocusRequestCurrent(cameraToken, focusToken)) return;
+        try {
+            // In constrained high-speed the HAL may override AF mode to CONTINUOUS_VIDEO. Use that
+            // mode explicitly when advertised instead of repeatedly switching to AUTO.
+            int mode = preferredHighSpeedAfMode();
+            CaptureRequest.Builder cancel = buildBaseRequest(
+                    region,
+                    mode,
+                    CaptureRequest.CONTROL_AF_TRIGGER_CANCEL
+            );
+            captureOne(cancel.build(), null);
+
+            cameraHandler.postDelayed(
+                    () -> installMeteredRepeating(cameraToken, focusToken, region, deliberate, attempt),
+                    55L
+            );
+        } catch (Throwable t) {
+            lastFocusMessage = "Falha ao preparar AF: " + safeMessage(t);
+        }
+    }
+
+    private void installMeteredRepeating(
+            int cameraToken,
+            int focusToken,
+            MeteringRectangle region,
+            boolean deliberate,
+            int attempt
+    ) {
+        if (!isFocusRequestCurrent(cameraToken, focusToken)) return;
+        try {
+            int mode = preferredHighSpeedAfMode();
+            CaptureRequest.Builder repeating = buildBaseRequest(
+                    region,
+                    mode,
+                    CaptureRequest.CONTROL_AF_TRIGGER_IDLE
+            );
+            setRepeating(repeating.build(), new CameraCaptureSession.CaptureCallback() {
+                private int lastAfState = -1;
+
+                @Override
+                public void onCaptureCompleted(
+                        CameraCaptureSession cameraCaptureSession,
+                        CaptureRequest request,
+                        android.hardware.camera2.TotalCaptureResult result
+                ) {
+                    if (!isFocusRequestCurrent(cameraToken, focusToken)) return;
+
+                    Rect crop = result.get(CaptureResult.SCALER_CROP_REGION);
+                    if (crop != null && crop.width() > 1 && crop.height() > 1) {
+                        meteringCrop = new Rect(crop);
+                    }
+
+                    Integer stateValue = result.get(CaptureResult.CONTROL_AF_STATE);
+                    if (stateValue == null) return;
+                    int state = stateValue;
+                    if (state == lastAfState) return;
+                    lastAfState = state;
+
+                    switch (state) {
+                        case CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN:
+                        case CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN:
+                            lastFocusMessage = deliberate ? "AF insistente procurando…" : "AF procurando…";
+                            break;
+                        case CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED:
+                            lastFocusMessage = "AF encontrou foco; travando…";
+                            // Once continuous AF has actually converged on the requested region,
+                            // lock that lens position instead of firing START too early.
+                            lockFocus(cameraToken, focusToken, region, deliberate, attempt);
+                            break;
+                        case CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED:
+                            lastFocusMessage = deliberate
+                                    ? "✓ Foco travado (toque e segure)"
+                                    : "✓ Foco travado no ponto tocado";
+                            break;
+                        case CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED:
+                        case CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED:
+                            if (deliberate && attempt < 1) {
+                                lastFocusMessage = "AF não fechou; tentando novamente…";
+                                focusLockIssuedToken = -1;
+                                cameraHandler.postDelayed(
+                                        () -> beginMeteredFocus(cameraToken, focusToken, region, true, attempt + 1),
+                                        180L
+                                );
+                            } else {
+                                lastFocusMessage = "⚠ AF não encontrou foco nesse ponto";
+                            }
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            });
+
+            // Do not trigger START immediately. Let CONTINUOUS_VIDEO move the lens toward the
+            // requested region first; nearby subjects in particular benefit from this settle time.
+            long settleMs = deliberate ? 1050L : 420L;
+            cameraHandler.postDelayed(
+                    () -> lockFocus(cameraToken, focusToken, region, deliberate, attempt),
+                    settleMs
+            );
+        } catch (Throwable t) {
+            lastFocusMessage = "Falha ao aplicar região de foco: " + safeMessage(t);
+        }
+    }
+
+    private synchronized void lockFocus(
+            int cameraToken,
+            int focusToken,
+            MeteringRectangle region,
+            boolean deliberate,
+            int attempt
+    ) {
+        if (!isFocusRequestCurrent(cameraToken, focusToken)) return;
+        if (focusLockIssuedToken == focusToken) return;
+        focusLockIssuedToken = focusToken;
+        try {
+            int mode = preferredHighSpeedAfMode();
+            CaptureRequest.Builder trigger = buildBaseRequest(
+                    region,
+                    mode,
+                    CaptureRequest.CONTROL_AF_TRIGGER_START
+            );
+            captureOne(trigger.build(), null);
+
+            // Return the trigger to IDLE while preserving the same region. In continuous AF modes,
+            // START locks the current focus until a later CANCEL; IDLE must not restart the trigger.
+            cameraHandler.postDelayed(() -> {
+                if (!isFocusRequestCurrent(cameraToken, focusToken)) return;
+                try {
+                    CaptureRequest.Builder hold = buildBaseRequest(
+                            region,
+                            mode,
+                            CaptureRequest.CONTROL_AF_TRIGGER_IDLE
+                    );
+                    setRepeating(
+                            hold.build(),
+                            new CameraCaptureSession.CaptureCallback() {
+                                private int lastAfState = -1;
+
+                                @Override
+                                public void onCaptureCompleted(
+                                        CameraCaptureSession s,
+                                        CaptureRequest r,
+                                        android.hardware.camera2.TotalCaptureResult result
+                                ) {
+                                    if (!isFocusRequestCurrent(cameraToken, focusToken)) return;
+                                    Rect crop = result.get(CaptureResult.SCALER_CROP_REGION);
+                                    if (crop != null && crop.width() > 1 && crop.height() > 1) {
+                                        meteringCrop = new Rect(crop);
+                                    }
+                                    Integer af = result.get(CaptureResult.CONTROL_AF_STATE);
+                                    if (af == null || af == lastAfState) return;
+                                    lastAfState = af;
+                                    if (af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED) {
+                                        lastFocusMessage = deliberate
+                                                ? "✓ Foco travado (toque e segure)"
+                                                : "✓ Foco travado no ponto tocado";
+                                    } else if (af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED) {
+                                        if (deliberate && attempt < 1) {
+                                            lastFocusMessage = "AF falhou; repetindo varredura…";
+                                            focusLockIssuedToken = -1;
+                                            cameraHandler.postDelayed(
+                                                    () -> beginMeteredFocus(cameraToken, focusToken, region, true, attempt + 1),
+                                                    180L
+                                            );
+                                        } else {
+                                            lastFocusMessage = "⚠ AF terminou sem encontrar foco";
+                                        }
+                                    } else if (af == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN
+                                            || af == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN) {
+                                        lastFocusMessage = "AF procurando…";
+                                    }
+                                }
+                            }
+                    );
+                } catch (Throwable t) {
+                    lastFocusMessage = "Falha ao manter foco: " + safeMessage(t);
+                }
+            }, 35L);
+        } catch (Throwable t) {
+            focusLockIssuedToken = -1;
+            lastFocusMessage = "Falha ao travar foco: " + safeMessage(t);
+        }
+    }
+
+    private void captureOne(
+            CaptureRequest request,
+            CameraCaptureSession.CaptureCallback callback
+    ) throws Exception {
+        if (samsungNative60Active && nativeSession != null) {
+            nativeSession.capture(request, callback, cameraHandler);
+            return;
+        }
+        if (session == null) throw new IllegalStateException("High-speed session indisponível");
+        session.captureBurst(session.createHighSpeedRequestList(request), callback, cameraHandler);
+    }
+
+    private void setRepeating(
+            CaptureRequest request,
+            CameraCaptureSession.CaptureCallback callback
+    ) throws Exception {
+        if (samsungNative60Active && nativeSession != null) {
+            nativeSession.setRepeatingRequest(request, callback, cameraHandler);
+            return;
+        }
+        if (session == null) throw new IllegalStateException("High-speed session indisponível");
+        session.setRepeatingBurst(
+                session.createHighSpeedRequestList(request),
+                callback,
+                cameraHandler
+        );
+    }
+
+    private int preferredHighSpeedAfMode() {
+        if (supportsAfMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)) {
+            return CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO;
+        }
+        if (supportsAfMode(CaptureRequest.CONTROL_AF_MODE_AUTO)) {
+            return CaptureRequest.CONTROL_AF_MODE_AUTO;
+        }
+        return CaptureRequest.CONTROL_AF_MODE_OFF;
+    }
+
+    private boolean isFocusRequestCurrent(int cameraToken, int focusToken) {
+        return cameraToken == generation.get()
+                && focusToken == focusSequence.get()
+                && (session != null || nativeSession != null)
+                && cameraDevice != null;
+    }
+
+    private CaptureRequest.Builder buildBaseRequest(MeteringRectangle region, int afTrigger) throws Exception {
+        return buildBaseRequest(region, preferredHighSpeedAfMode(), afTrigger);
+    }
+
+    private CaptureRequest.Builder buildBaseRequest(
+            MeteringRectangle region,
+            int afMode,
+            int afTrigger
+    ) throws Exception {
+        CaptureRequest.Builder builder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+        builder.addTarget(cameraSurface);
+        builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+        builder.set(CaptureRequest.CONTROL_CAPTURE_INTENT,
+                CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD);
+        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, selectedRange);
+        builder.set(CaptureRequest.CONTROL_AF_MODE, afMode);
+        if (region != null && maxRegionsAf > 0) {
+            builder.set(CaptureRequest.CONTROL_AF_REGIONS, new MeteringRectangle[]{region});
+        }
+        if (region != null && maxRegionsAe > 0) {
+            builder.set(CaptureRequest.CONTROL_AE_REGIONS, new MeteringRectangle[]{region});
+        }
+        if (afMode != CaptureRequest.CONTROL_AF_MODE_OFF) {
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, afTrigger);
+        }
+        return builder;
+    }
+
+    private MeteringRectangle buildMeteringRegion(float nx, float ny) {
+        nx = clamp01(nx);
+        ny = clamp01(ny);
+
+        // RootEncoder rotates the GL output after Camera2. Undo display rotation first.
+        float sensorX;
+        float sensorY;
+        switch (sourceRotation) {
+            case 90:
+                sensorX = ny;
+                sensorY = 1f - nx;
+                break;
+            case 180:
+                sensorX = 1f - nx;
+                sensorY = 1f - ny;
+                break;
+            case 270:
+                sensorX = 1f - ny;
+                sensorY = nx;
+                break;
+            default:
+                sensorX = nx;
+                sensorY = ny;
+                break;
+        }
+
+        // Camera2 AF coordinates are not simply the whole sensor when a 4:3 sensor feeds a 16:9
+        // video stream.  Map the tap into the actual crop used by the stream. Prefer the crop the
+        // HAL reports in CaptureResult; before the first result, derive the centered aspect crop.
+        Rect crop = meteringCrop;
+        if (crop == null || crop.width() <= 1 || crop.height() <= 1) {
+            crop = deriveStreamCrop(activeArray, sourceWidth, sourceHeight);
+        }
+
+        int cx = crop.left + Math.round(sensorX * Math.max(1, crop.width() - 1));
+        int cy = crop.top + Math.round(sensorY * Math.max(1, crop.height() - 1));
+
+        // Keep AF region fairly tight so a small nearby object does not share most of the region
+        // with the background. Roughly 8-10% of the visible short side works well for tap focus.
+        int half = Math.max(24, Math.min(crop.width(), crop.height()) / 22);
+        int left = clamp(cx - half, crop.left, crop.right - 2);
+        int top = clamp(cy - half, crop.top, crop.bottom - 2);
+        int right = clamp(cx + half, left + 1, crop.right - 1);
+        int bottom = clamp(cy + half, top + 1, crop.bottom - 1);
+        return new MeteringRectangle(new Rect(left, top, right, bottom), MeteringRectangle.METERING_WEIGHT_MAX);
+    }
+
+    private static Rect deriveStreamCrop(Rect sensor, int width, int height) {
+        if (sensor == null || sensor.width() <= 1 || sensor.height() <= 1 || width <= 0 || height <= 0) {
+            return sensor == null ? new Rect(0, 0, 2, 2) : new Rect(sensor);
+        }
+        double streamAspect = (double) width / (double) height;
+        double sensorAspect = (double) sensor.width() / (double) sensor.height();
+        if (Math.abs(streamAspect - sensorAspect) < 0.001) return new Rect(sensor);
+
+        if (sensorAspect > streamAspect) {
+            int wantedWidth = Math.max(2, (int) Math.round(sensor.height() * streamAspect));
+            int inset = Math.max(0, (sensor.width() - wantedWidth) / 2);
+            return new Rect(sensor.left + inset, sensor.top, sensor.right - inset, sensor.bottom);
+        } else {
+            int wantedHeight = Math.max(2, (int) Math.round(sensor.width() / streamAspect));
+            int inset = Math.max(0, (sensor.height() - wantedHeight) / 2);
+            return new Rect(sensor.left, sensor.top + inset, sensor.right, sensor.bottom - inset);
+        }
+    }
+
+    private void refreshCameraCharacteristics(String id) {
+        try {
+            CameraCharacteristics c = cameraManager.getCameraCharacteristics(id);
+            activeArray = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+            Integer af = c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF);
+            Integer ae = c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
+            Float minFocus = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+            int[] modes = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+            maxRegionsAf = af == null ? 0 : af;
+            maxRegionsAe = ae == null ? 0 : ae;
+            minimumFocusDistance = minFocus == null ? 0f : minFocus;
+            availableAfModes = modes == null ? new int[0] : modes;
+            meteringCrop = null;
+        } catch (Throwable t) {
+            activeArray = null;
+            maxRegionsAf = 0;
+            maxRegionsAe = 0;
+            minimumFocusDistance = 0f;
+            availableAfModes = new int[0];
+            meteringCrop = null;
+        }
+    }
+
+    private boolean supportsAfMode(int mode) {
+        for (int available : availableAfModes) if (available == mode) return true;
+        return false;
+    }
+
+    private static float clamp01(float value) {
+        return Math.max(0f, Math.min(1f, value));
+    }
+
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    private Range<Integer> findHighSpeedRange(String id, Size size) {
+        try {
+            CameraCharacteristics c = cameraManager.getCameraCharacteristics(id);
+            StreamConfigurationMap map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            if (map == null) return null;
+            Range<Integer>[] ranges = map.getHighSpeedVideoFpsRangesFor(size);
+            if (ranges == null || ranges.length == 0) return null;
+
+            // Constrained high-speed recording is kept on a fixed high-speed range. Variable
+            // ranges such as [60,120] are intended for preview-oriented use and proved unstable
+            // on the Samsung recording path used by this source. Prefer the already validated
+            // fixed 120 fps capture and let RootEncoder's GL stage deliver 60 fps downstream.
+            Range<Integer> fixed120 = null;
+            Range<Integer> bestFixed = null;
+            Range<Integer> bestAny = null;
+            for (Range<Integer> range : ranges) {
+                if (range == null || range.getUpper() < 120) continue;
+                if (range.getLower() == 120 && range.getUpper() == 120) fixed120 = range;
+                if (range.getLower().equals(range.getUpper())) {
+                    if (bestFixed == null || range.getUpper() < bestFixed.getUpper()) bestFixed = range;
+                }
+                if (bestAny == null || range.getUpper() < bestAny.getUpper()) bestAny = range;
+            }
+            return fixed120 != null ? fixed120 : (bestFixed != null ? bestFixed : bestAny);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private synchronized void closeCameraObjects(boolean stopThread) {
+        try {
+            if (nativeSession != null) {
+                try { nativeSession.stopRepeating(); } catch (Exception ignored) { }
+                try { nativeSession.abortCaptures(); } catch (Exception ignored) { }
+                nativeSession.close();
+            }
+        } catch (Exception ignored) { }
+        nativeSession = null;
+        samsungNative60Active = false;
+
+        try {
+            if (session != null) {
+                try { session.stopRepeating(); } catch (Exception ignored) { }
+                try { session.abortCaptures(); } catch (Exception ignored) { }
+                session.close();
+            }
+        } catch (Exception ignored) { }
+        session = null;
+
+        try { if (cameraDevice != null) cameraDevice.close(); } catch (Exception ignored) { }
+        cameraDevice = null;
+
+        if (stopThread) {
+            try { if (cameraSurface != null) cameraSurface.release(); } catch (Exception ignored) { }
+            cameraSurface = null;
+            if (cameraThread != null) {
+                cameraThread.quitSafely();
+                cameraThread = null;
+                cameraHandler = null;
+            }
+        }
+    }
+
+    private static String safeMessage(Throwable t) {
+        String message = t.getMessage();
+        return message == null || message.trim().isEmpty() ? t.getClass().getSimpleName() : message;
+    }
+}

@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+import struct
+import unittest
+from multiprocessing import shared_memory
+
+from video_bridge import (
+    GLOBAL_HEADER_SIZE,
+    MAGIC,
+    MAX_PAYLOAD,
+    PIXEL_FORMAT_I420,
+    SHM_NAME,
+    SLOT_COUNT,
+    SLOT_HEADER_SIZE,
+    VERSION,
+    ObsVideoBridge,
+)
+
+_GLOBAL = struct.Struct("<4sIIIIIIIQQQII")
+_SLOT = struct.Struct("<QQQIIIIIIIIQ")
+
+
+class VideoBridgeTests(unittest.TestCase):
+    def test_shared_memory_roundtrip(self):
+        bridge = ObsVideoBridge(enabled=True)
+        try:
+            width, height = 320, 180
+            cw, ch = width // 2, height // 2
+            payload = b"\x10" * (width * height) + b"\x80" * (cw * ch * 2)
+            bridge._publish_i420(width, height, 123456789, payload)
+
+            shm = shared_memory.SharedMemory(name=SHM_NAME, create=False)
+            try:
+                g = _GLOBAL.unpack_from(shm.buf, 0)
+                self.assertEqual(g[0], MAGIC)
+                self.assertEqual(g[1], VERSION)
+                self.assertEqual(g[8], 1)
+                slot = g[6]
+                self.assertLess(slot, SLOT_COUNT)
+
+                off = GLOBAL_HEADER_SIZE + slot * (SLOT_HEADER_SIZE + MAX_PAYLOAD)
+                h = _SLOT.unpack_from(shm.buf, off)
+                self.assertEqual(h[1], 1)
+                self.assertEqual(h[2], 123456789)
+                self.assertEqual(h[3:6], (width, height, PIXEL_FORMAT_I420))
+                self.assertEqual(h[6], len(payload))
+                self.assertEqual(h[0], h[-1])
+                self.assertEqual(h[0] & 1, 0)
+                payload_off = off + SLOT_HEADER_SIZE
+                self.assertEqual(bytes(shm.buf[payload_off : payload_off + len(payload)]), payload)
+            finally:
+                shm.close()
+        finally:
+            bridge.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

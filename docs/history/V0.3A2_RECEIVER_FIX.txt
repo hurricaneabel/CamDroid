@@ -1,0 +1,12 @@
+WiFi Cam OBS - Receiver v0.3a.2
+
+Correcoes sobre v0.3a.1:
+- restaura reuse=1 no socket UDP do FFmpeg/PyAV no Windows;
+- evita WSAEADDRINUSE/Errno 10048 observado mesmo com a porta 5001 livre;
+- aguarda o worker anterior encerrar ao parar/reiniciar o receiver;
+- mantem as melhorias de estabilidade e desempenho da v0.3a.1:
+  FIFO 8192, socket buffer 4 MB, timeout 3 s, probe 8 KiB e handoff latest-frame.
+
+IMPORTANTE:
+- Nao use uma Fonte de Midia UDP do OBS ao mesmo tempo.
+- O OBS deve usar Captura de janela -> WiFi Cam OBS - Preview.

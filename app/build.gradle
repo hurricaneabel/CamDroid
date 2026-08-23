@@ -1,0 +1,30 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.wificamobs.app'
+    compileSdk 37
+
+    defaultConfig {
+        applicationId 'com.wificamobs.app'
+        minSdk 23
+        targetSdk 35
+        versionCode 600
+        versionName '0.6.0'
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'com.github.pedroSG94:RTSP-Server:1.4.2'
+    implementation 'com.github.pedroSG94.RootEncoder:library:2.8.0'
+}

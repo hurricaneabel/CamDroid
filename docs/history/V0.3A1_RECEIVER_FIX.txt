@@ -1,0 +1,15 @@
+WiFi Cam OBS — V0.3a.1 Receiver stability/FPS patch
+
+Fixes:
+- UDP FIFO: 128 -> 8192 MPEG-TS packets
+- socket receive buffer: 64 KiB -> 4 MiB
+- receive timeout: 0.5 s -> 3 s
+- removes UDP socket reuse flag
+- MPEG-TS probe: 32 B -> 8 KiB
+- decoder no longer converts every frame to PIL; only newest frame is converted
+- when dedicated OBS preview is visible, only that surface is rendered
+- preview defaults to 1280x720 to avoid scaling in the common 720p mode
+- UI polling 10 ms -> 8 ms
+- receiver now shows useful reconnect error details instead of only OSError
+
+This patch replaces only windows/receiver files. Android app is unchanged.

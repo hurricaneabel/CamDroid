@@ -1,0 +1,11 @@
+WiFi Cam OBS v0.3b
+
+Mudança principal:
+- abandona UDP/MPEG-TS cru, que apresentou conexão intermitente e glitches;
+- Android volta a fornecer RTSP local;
+- receiver Windows conecta por RTSP/TCP e entrega o frame mais recente;
+- OBS usa Captura de janela do receiver, não Fonte de mídia;
+- 60 FPS removido temporariamente até medição real no Camera2/encoder.
+
+Extraia sobre a raiz do projeto e aceite substituir app/ e windows/receiver/.
+Não substitui build.gradle da raiz nem gradle-wrapper.properties.

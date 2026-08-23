@@ -1,0 +1,2030 @@
+package com.wificamobs.app;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CameraMetadata;
+import android.hardware.camera2.params.StreamConfigurationMap;
+import android.media.MediaRecorder;
+import android.media.AudioDeviceCallback;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
+import android.os.Build;
+import android.graphics.SurfaceTexture;
+import android.os.Bundle;
+import android.util.Range;
+import android.util.Size;
+import android.view.SurfaceHolder;
+import android.view.WindowManager;
+import android.view.MotionEvent;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.FrameLayout;
+import android.widget.ScrollView;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.Spinner;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import com.pedro.common.ConnectChecker;
+import com.pedro.common.VideoCodec;
+import com.pedro.encoder.input.video.CameraHelper;
+import com.pedro.encoder.utils.gl.AspectRatioMode;
+import com.pedro.encoder.input.sources.audio.MicrophoneSource;
+import com.pedro.encoder.input.sources.video.Camera2Source;
+import com.pedro.encoder.input.video.CameraOpenException;
+import com.pedro.library.view.OpenGlView;
+import com.pedro.rtspserver.RtspServerCamera2;
+import com.pedro.rtspserver.RtspServerStream;
+import com.pedro.rtspserver.server.ClientListener;
+import com.pedro.rtspserver.server.ServerClient;
+
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Enumeration;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.Set;
+
+public class MainActivity extends Activity implements ConnectChecker, ClientListener, SurfaceHolder.Callback {
+
+    private static final int REQUEST_PERMISSIONS = 1001;
+    private static final int RTSP_PORT = 8554;
+
+    private OpenGlView previewView;
+    private FrameLayout rootLayout;
+    private ScrollView controlsPanel;
+    private Button controlsToggleButton;
+    private TextView panelDragHandle;
+    private Button themeToggleButton;
+    private boolean controlsVisible = true;
+    private boolean darkTheme = true;
+    private TextView statusText;
+    private TextView urlText;
+    private TextView clientText;
+    private TextView previewBadge;
+    private TextView cameraDiagnosticsText;
+    private TextView fpsDiagnosticsText;
+    private View focusIndicator;
+    private Spinner cameraSpinner;
+    private Spinner resolutionSpinner;
+    private Spinner fpsSpinner;
+    private Spinner bitrateSpinner;
+    private Switch micSwitch;
+    private Spinner micDeviceSpinner;
+    private TextView micDeviceStatusText;
+    private Button streamButton;
+    private Button copyButton;
+    private Button highSpeedTestButton;
+
+    // Camera2Base remains only for discovery and the idle preview. Active RTSP sessions use
+    // StreamBase so rotation updates camera orientation, portrait state and preview size together.
+    private RtspServerCamera2 rtspCamera;
+    private RtspServerStream highSpeedStream; // active StreamBase RTSP server (30 or 60)
+    private HighSpeedCamera2Source highSpeedSource;
+    private Camera2Source normalStreamSource;
+    private MicrophoneSource highSpeedMicSource; // shared StreamBase microphone source
+    private boolean usingStreamBase = false;
+    private boolean usingHighSpeedStream = false;
+    private final List<CameraOption> cameraOptions = new ArrayList<>();
+    private final List<ResolutionOption> resolutionOptions = new ArrayList<>();
+    private final List<Integer> fpsOptions = new ArrayList<>();
+    private final List<AudioInputOption> audioInputOptions = new ArrayList<>();
+    private AudioManager audioManager;
+    private boolean ignoreMicDeviceSelection = false;
+    private AudioDeviceCallback audioDeviceCallback;
+
+    private boolean cameraReady = false;
+    private boolean ignoreCameraSelection = false;
+    private boolean ignoreResolutionSelection = false;
+    private boolean ignoreFpsSelection = false;
+    private boolean audioWasPrepared = false;
+    private boolean ignoreMicToggle = false;
+    private int activeBitrateMbps = 0;
+    private String selectedCameraId = null;
+    private ResolutionOption activeResolution = null;
+    private int activeFps = 0;
+    private int preparedFps = 0;
+    private int measuredFps = 0;
+    private double measuredFpsAverage = 0.0;
+    private final Deque<Integer> recentFpsSamples = new ArrayDeque<>();
+    private HighSpeedProbe highSpeedProbe = null;
+    private boolean highSpeedProbeRunning = false;
+    private Runnable focusLongPressRunnable = null;
+    private boolean focusLongPressTriggered = false;
+    private float focusDownX = 0f;
+    private float focusDownY = 0f;
+    private float panelDragStartY = 0f;
+    private float panelDragStartX = 0f;
+    private boolean panelDragHorizontal = false;
+    private boolean panelDragging = false;
+    private long lastBackAtMs = 0L;
+    private int lastRootLayoutWidth = -1;
+    private int lastRootLayoutHeight = -1;
+    private int panelReflowToken = 0;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        darkTheme = getSharedPreferences("wifi_cam_obs_prefs", MODE_PRIVATE).getBoolean("dark_theme", true);
+        setTheme(darkTheme ? R.style.AppTheme_Dark : R.style.AppTheme_Light);
+        super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        setContentView(R.layout.activity_main);
+
+        bindViews();
+        // Samsung-like behavior: preserve camera aspect ratio across rotation.
+        // The encoded canvas stays fixed; rotated content is letterboxed instead of stretched.
+        try { previewView.setAspectRatioMode(AspectRatioMode.Adjust); } catch (Exception ignored) { }
+        setupStaticSpinners();
+        setupUiActions();
+        setupResponsivePanelLayout();
+        rootLayout.post(this::updatePanelLayout);
+
+        previewView.getHolder().addCallback(this);
+        requestNeededPermissions();
+    }
+
+    private void bindViews() {
+        previewView = findViewById(R.id.previewView);
+        rootLayout = findViewById(R.id.rootLayout);
+        controlsPanel = findViewById(R.id.controlsPanel);
+        controlsToggleButton = findViewById(R.id.controlsToggleButton);
+        panelDragHandle = findViewById(R.id.panelDragHandle);
+        themeToggleButton = findViewById(R.id.themeToggleButton);
+        statusText = findViewById(R.id.statusText);
+        urlText = findViewById(R.id.urlText);
+        clientText = findViewById(R.id.clientText);
+        previewBadge = findViewById(R.id.previewBadge);
+        cameraDiagnosticsText = findViewById(R.id.cameraDiagnosticsText);
+        fpsDiagnosticsText = findViewById(R.id.fpsDiagnosticsText);
+        focusIndicator = findViewById(R.id.focusIndicator);
+        cameraSpinner = findViewById(R.id.cameraSpinner);
+        resolutionSpinner = findViewById(R.id.resolutionSpinner);
+        fpsSpinner = findViewById(R.id.fpsSpinner);
+        bitrateSpinner = findViewById(R.id.bitrateSpinner);
+        micSwitch = findViewById(R.id.micSwitch);
+        micDeviceSpinner = findViewById(R.id.micDeviceSpinner);
+        micDeviceStatusText = findViewById(R.id.micDeviceStatusText);
+        streamButton = findViewById(R.id.streamButton);
+        copyButton = findViewById(R.id.copyButton);
+        highSpeedTestButton = findViewById(R.id.highSpeedTestButton);
+    }
+
+    private void setupStaticSpinners() {
+        setSpinnerStrings(fpsSpinner, new String[]{"30"});
+        setSpinnerStrings(bitrateSpinner, new String[]{"Economia · 2 Mbps", "Padrão · 4 Mbps", "Alta · 6 Mbps", "Máxima · 8 Mbps"});
+        bitrateSpinner.setSelection(1);
+    }
+
+    private void setControlsVisible(boolean visible) {
+        controlsVisible = visible;
+        if (controlsPanel != null) {
+            controlsPanel.animate().cancel();
+            controlsPanel.setTranslationX(0f);
+            controlsPanel.setTranslationY(0f);
+            controlsPanel.setAlpha(1f);
+            controlsPanel.setVisibility(visible ? View.VISIBLE : View.GONE);
+        }
+        if (controlsToggleButton != null) {
+            controlsToggleButton.setVisibility(visible ? View.GONE : View.VISIBLE);
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) controlsToggleButton.getLayoutParams();
+            lp.gravity = Gravity.TOP | Gravity.END;
+            lp.leftMargin = 0;
+            lp.topMargin = dp(14);
+            lp.rightMargin = dp(14);
+            controlsToggleButton.setLayoutParams(lp);
+        }
+        if (visible && rootLayout != null) rootLayout.post(this::updatePanelLayout);
+        updateMinimalPreviewBadge();
+        updateChromeLabels();
+    }
+
+    private void setupResponsivePanelLayout() {
+        if (rootLayout == null) return;
+        rootLayout.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            int width = Math.max(0, right - left);
+            int height = Math.max(0, bottom - top);
+            if (width <= 0 || height <= 0) return;
+            if (width == lastRootLayoutWidth && height == lastRootLayoutHeight) return;
+            lastRootLayoutWidth = width;
+            lastRootLayoutHeight = height;
+
+            // This callback runs only after Android has committed the new window dimensions.
+            // Re-anchor the sheet here instead of trusting Configuration timing during rotation.
+            view.post(() -> {
+                updatePanelLayout();
+                updateMinimalPreviewBadge();
+            });
+        });
+    }
+
+    private boolean isPortraitUi() {
+        if (rootLayout != null && rootLayout.getWidth() > 0 && rootLayout.getHeight() > 0) {
+            return rootLayout.getHeight() >= rootLayout.getWidth();
+        }
+        return getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT;
+    }
+
+    private void collapseControlsAnimated() {
+        if (!controlsVisible || controlsPanel == null) return;
+        controlsPanel.animate().cancel();
+        boolean portrait = isPortraitUi();
+        float distance = portrait
+                ? Math.max(controlsPanel.getHeight(), dp(220))
+                : Math.max(controlsPanel.getWidth(), dp(300));
+        android.view.ViewPropertyAnimator animator = controlsPanel.animate()
+                .alpha(0.18f)
+                .setDuration(180L);
+        if (portrait) animator.translationY(distance);
+        else animator.translationX(distance);
+        animator.withEndAction(() -> {
+                    controlsPanel.setAlpha(1f);
+                    controlsPanel.setTranslationX(0f);
+                    controlsPanel.setTranslationY(0f);
+                    setControlsVisible(false);
+                })
+                .start();
+    }
+
+    private void updatePanelLayout() {
+        if (controlsPanel == null || rootLayout == null) return;
+        int width = rootLayout.getWidth();
+        int height = rootLayout.getHeight();
+        if (width <= 0 || height <= 0) return;
+
+        // A rotation can happen while a drag/collapse animation is in progress. Clear the
+        // old axis transform first so the sheet never ends up floating at the bottom/right.
+        controlsPanel.animate().cancel();
+        controlsPanel.setTranslationX(0f);
+        controlsPanel.setTranslationY(0f);
+        controlsPanel.setAlpha(1f);
+        panelDragging = false;
+
+        boolean portrait = height >= width;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) controlsPanel.getLayoutParams();
+        if (portrait) {
+            // Portrait = true bottom sheet. Keep it anchored to the bottom edge.
+            lp.width = Math.max(dp(280), width - dp(16));
+            lp.height = Math.max(dp(260), Math.min((int) (height * 0.48f), dp(500)));
+            lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        } else {
+            // Landscape = side sheet pinned to the top-right corner. Never reuse the old
+            // portrait height/center gravity, which was the cause of the panel dropping down.
+            lp.width = Math.min(dp(360), Math.max(dp(300), (int) (width * 0.38f)));
+            lp.height = Math.max(dp(260), height - dp(16));
+            lp.gravity = Gravity.TOP | Gravity.END;
+        }
+        lp.setMargins(dp(8), dp(8), dp(8), dp(8));
+        controlsPanel.setLayoutParams(lp);
+        controlsPanel.requestLayout();
+
+        // A pending drag animation from the previous orientation must never survive the reflow.
+        controlsPanel.setTranslationX(0f);
+        controlsPanel.setTranslationY(0f);
+    }
+
+    private void setupPanelDragGesture() {
+        if (panelDragHandle == null || controlsPanel == null) return;
+        panelDragHandle.setOnTouchListener((view, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    panelDragStartX = event.getRawX();
+                    panelDragStartY = event.getRawY();
+                    panelDragHorizontal = !isPortraitUi();
+                    panelDragging = true;
+                    controlsPanel.animate().cancel();
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (!panelDragging) return true;
+                    if (panelDragHorizontal) {
+                        float dx = Math.max(0f, event.getRawX() - panelDragStartX);
+                        controlsPanel.setTranslationX(dx);
+                        controlsPanel.setTranslationY(0f);
+                    } else {
+                        float dy = Math.max(0f, event.getRawY() - panelDragStartY);
+                        controlsPanel.setTranslationY(dy);
+                        controlsPanel.setTranslationX(0f);
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (!panelDragging) return true;
+                    panelDragging = false;
+                    float moved = panelDragHorizontal
+                            ? Math.max(0f, event.getRawX() - panelDragStartX)
+                            : Math.max(0f, event.getRawY() - panelDragStartY);
+                    if (moved >= dp(64)) {
+                        collapseControlsAnimated();
+                    } else {
+                        controlsPanel.animate()
+                                .translationX(0f)
+                                .translationY(0f)
+                                .alpha(1f)
+                                .setDuration(140L)
+                                .start();
+                    }
+                    return true;
+                default:
+                    return true;
+            }
+        });
+    }
+
+    private void updateMinimalPreviewBadge() {
+        if (previewBadge == null) return;
+        if (!controlsVisible && isStreamingNow()) {
+            int fps = activeFps > 0 ? activeFps : selectedFpsOrDefault();
+            previewBadge.setText(fps + " FPS");
+            previewBadge.setVisibility(View.VISIBLE);
+        } else {
+            previewBadge.setVisibility(View.GONE);
+        }
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private void updateChromeLabels() {
+        if (controlsToggleButton != null) {
+            controlsToggleButton.setText("☰");
+            controlsToggleButton.setContentDescription("Mostrar controles");
+        }
+        if (themeToggleButton != null) {
+            themeToggleButton.setText(darkTheme ? "☀  Claro" : "☾  Escuro");
+        }
+    }
+
+    private void setSpinnerStrings(Spinner spinner, String[] values) {
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, R.layout.spinner_item, values);
+        adapter.setDropDownViewResource(R.layout.spinner_dropdown_item);
+        spinner.setAdapter(adapter);
+    }
+
+    private void setupUiActions() {
+        controlsToggleButton.setOnClickListener(v -> setControlsVisible(true));
+        setupPanelDragGesture();
+        themeToggleButton.setOnClickListener(v -> {
+            if (isStreamingNow()) {
+                toast("Pare a câmera para trocar o tema.");
+                return;
+            }
+            darkTheme = !darkTheme;
+            getSharedPreferences("wifi_cam_obs_prefs", MODE_PRIVATE)
+                    .edit().putBoolean("dark_theme", darkTheme).apply();
+            recreate();
+        });
+        setControlsVisible(true);
+        streamButton.setOnClickListener(v -> {
+            if (rtspCamera == null) return;
+            if (isStreamingNow()) stopStreaming();
+            else startStreaming();
+        });
+
+        copyButton.setOnClickListener(v -> {
+            String url = urlText.getText().toString().trim();
+            ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            clipboard.setPrimaryClip(ClipData.newPlainText("RTSP URL", url));
+            toast("URL copiada");
+        });
+
+        highSpeedTestButton.setOnClickListener(v -> runHighSpeedProbe());
+
+        cameraSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, android.view.View view, int position, long id) {
+                if (ignoreCameraSelection || position < 0 || position >= cameraOptions.size()) return;
+                handleCameraSelection(cameraOptions.get(position));
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+
+        resolutionSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, android.view.View view, int position, long id) {
+                if (ignoreResolutionSelection || rtspCamera == null || isStreamingNow()) return;
+                refreshFpsOptions();
+                updateCameraDiagnostics();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+
+        fpsSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, android.view.View view, int position, long id) {
+                if (ignoreFpsSelection || position < 0 || position >= fpsOptions.size()) return;
+                int requested = fpsOptions.get(position);
+                if (isStreamingNow()) {
+                    handleLiveFpsChange(requested);
+                } else {
+                    updateFpsDiagnostics();
+                    updateCameraDiagnostics();
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+
+        bitrateSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, android.view.View view, int position, long id) {
+                if (!isStreamingNow()) return;
+                int bitrateMbps = bitrateMbpsForPosition(position);
+                if (bitrateMbps == activeBitrateMbps) return;
+                try {
+                    if (usingStreamBase && highSpeedStream != null) highSpeedStream.setVideoBitrateOnFly(bitrateMbps * 1_000_000);
+                    else rtspCamera.setVideoBitrateOnFly(bitrateMbps * 1_000_000);
+                    activeBitrateMbps = bitrateMbps;
+                    updateLiveControlsStatus();
+                    status("Bitrate alterado para " + bitrateMbps + " Mbps sem desconectar o receiver.");
+                } catch (Exception e) {
+                    status("Não foi possível alterar o bitrate ao vivo: " + safeMessage(e));
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+
+        micSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (ignoreMicToggle || !isStreamingNow()) return;
+            if (!audioWasPrepared) {
+                ignoreMicToggle = true;
+                micSwitch.setChecked(false);
+                ignoreMicToggle = false;
+                status("Áudio não foi preparado nesta sessão. Pare e inicie a câmera novamente.");
+                return;
+            }
+            try {
+                if (usingStreamBase && highSpeedMicSource != null) {
+                    if (isChecked) highSpeedMicSource.unMute();
+                    else highSpeedMicSource.mute();
+                } else {
+                    if (isChecked) rtspCamera.enableAudio();
+                    else rtspCamera.disableAudio();
+                }
+                status(isChecked ? "Microfone ligado sem desconectar o receiver." : "Microfone silenciado. O vídeo continua conectado.");
+                updateLiveControlsStatus();
+            } catch (Exception e) {
+                status("Não foi possível alterar o microfone: " + safeMessage(e));
+            }
+        });
+
+        micDeviceSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, android.view.View view, int position, long id) {
+                if (ignoreMicDeviceSelection || position < 0 || position >= audioInputOptions.size()) return;
+                AudioInputOption option = audioInputOptions.get(position);
+                updateMicDeviceStatus("Selecionado: " + option.label);
+                if (!isStreamingNow()) return;
+
+                if (usingStreamBase && highSpeedMicSource != null && audioWasPrepared) {
+                    applyPreferredAudioDevice(option, true);
+                } else if (!option.isAutomatic()) {
+                    status("Para trocar um microfone físico durante 30 FPS, pare e inicie novamente; o app usará a rota compatível.");
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+
+        previewView.setOnTouchListener((view, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    focusDownX = event.getX();
+                    focusDownY = event.getY();
+                    focusLongPressTriggered = false;
+                    if (focusLongPressRunnable != null) view.removeCallbacks(focusLongPressRunnable);
+                    focusLongPressRunnable = () -> {
+                        focusLongPressTriggered = true;
+                        requestPreviewFocus(view, focusDownX, focusDownY, true);
+                    };
+                    view.postDelayed(focusLongPressRunnable, 480L);
+                    return true;
+
+                case MotionEvent.ACTION_MOVE:
+                    float dx = event.getX() - focusDownX;
+                    float dy = event.getY() - focusDownY;
+                    if (dx * dx + dy * dy > 36f * 36f && focusLongPressRunnable != null) {
+                        view.removeCallbacks(focusLongPressRunnable);
+                    }
+                    return true;
+
+                case MotionEvent.ACTION_UP:
+                    if (focusLongPressRunnable != null) view.removeCallbacks(focusLongPressRunnable);
+                    if (!focusLongPressTriggered) {
+                        requestPreviewFocus(view, event.getX(), event.getY(), false);
+                    }
+                    return true;
+
+                case MotionEvent.ACTION_CANCEL:
+                    if (focusLongPressRunnable != null) view.removeCallbacks(focusLongPressRunnable);
+                    return true;
+
+                default:
+                    return true;
+            }
+        });
+    }
+
+    private void requestPreviewFocus(View view, float x, float y, boolean deliberate) {
+        boolean accepted = false;
+        String detail = null;
+        try {
+            if (usingHighSpeedStream && highSpeedSource != null) {
+                float nx = clamp01(x / Math.max(1f, view.getWidth()));
+                float ny = clamp01(y / Math.max(1f, view.getHeight()));
+                accepted = deliberate
+                        ? highSpeedSource.longPressToFocus(nx, ny)
+                        : highSpeedSource.tapToFocus(nx, ny);
+                detail = highSpeedSource.getLastFocusMessage();
+                if (accepted) {
+                    previewView.postDelayed(() -> {
+                        if (usingHighSpeedStream && highSpeedSource != null) {
+                            status(highSpeedSource.getLastFocusMessage());
+                        }
+                    }, deliberate ? 900L : 500L);
+                    previewView.postDelayed(() -> {
+                        if (usingHighSpeedStream && highSpeedSource != null) {
+                            status(highSpeedSource.getLastFocusMessage());
+                        }
+                    }, deliberate ? 1800L : 1300L);
+                }
+            } else if (usingStreamBase && normalStreamSource != null) {
+                MotionEvent synthetic = MotionEvent.obtain(
+                        android.os.SystemClock.uptimeMillis(),
+                        android.os.SystemClock.uptimeMillis(),
+                        MotionEvent.ACTION_UP,
+                        x, y, 0
+                );
+                try {
+                    accepted = normalStreamSource.tapToFocus(view, synthetic);
+                } finally {
+                    synthetic.recycle();
+                }
+                detail = accepted ? "Foco Camera2 solicitado" : "Foco por toque não suportado por esta câmera";
+            } else if (rtspCamera != null) {
+                // RootEncoder's standard path only exposes tapToFocus. Long press still performs
+                // the same Camera2 metering request; the stronger long-press sequence is for our
+                // custom high-speed path.
+                MotionEvent synthetic = MotionEvent.obtain(
+                        android.os.SystemClock.uptimeMillis(),
+                        android.os.SystemClock.uptimeMillis(),
+                        MotionEvent.ACTION_UP,
+                        x, y, 0
+                );
+                try {
+                    accepted = rtspCamera.tapToFocus(view, synthetic);
+                } finally {
+                    synthetic.recycle();
+                }
+                detail = accepted ? "Foco Camera2 solicitado" : "Foco por toque não suportado por esta câmera";
+            }
+        } catch (Exception e) {
+            detail = safeMessage(e);
+        }
+        showFocusIndicator(x, y, accepted);
+        if (detail != null) status(detail);
+    }
+
+    private void showFocusIndicator(float x, float y, boolean success) {
+        if (focusIndicator == null || previewView == null) return;
+        focusIndicator.animate().cancel();
+        focusIndicator.setAlpha(1f);
+        focusIndicator.setVisibility(View.VISIBLE);
+        focusIndicator.setSelected(success);
+        float px = previewView.getX() + x - focusIndicator.getWidth() / 2f;
+        float py = previewView.getY() + y - focusIndicator.getHeight() / 2f;
+        focusIndicator.setX(px);
+        focusIndicator.setY(py);
+        focusIndicator.animate().alpha(0f).setStartDelay(650L).setDuration(250L)
+                .withEndAction(() -> focusIndicator.setVisibility(View.INVISIBLE)).start();
+    }
+
+    private static float clamp01(float value) {
+        return Math.max(0f, Math.min(1f, value));
+    }
+
+    private void handleCameraSelection(CameraOption target) {
+        if (target.id.equals(selectedCameraId)) {
+            updateCameraDiagnostics();
+            return;
+        }
+
+        String previousId = selectedCameraId;
+        boolean streaming = isStreamingNow();
+
+        if (streaming) {
+            if (activeResolution == null) {
+                revertCameraSpinner(previousId);
+                status("Troca de câmera bloqueada: resolução ativa desconhecida.");
+                return;
+            }
+            if (usingHighSpeedStream) {
+                if (!cameraSupportsHighSpeed(target.id, activeResolution)) {
+                    revertCameraSpinner(previousId);
+                    status("A câmera ID " + target.id + " não suporta high-speed nessa resolução. A câmera atual foi mantida.");
+                    return;
+                }
+            } else if (!cameraSupportsResolution(target.id, activeResolution)) {
+                revertCameraSpinner(previousId);
+                status("A câmera ID " + target.id + " não suporta " + activeResolution + ". A transmissão foi mantida na câmera atual.");
+                return;
+            }
+        }
+
+        try {
+            status(streaming ? "Trocando câmera durante a transmissão…" : "Trocando câmera…");
+            if (streaming && usingHighSpeedStream && highSpeedSource != null) {
+                highSpeedSource.switchCamera(target.id);
+                selectedCameraId = target.id;
+                highSpeedStream.requestKeyframe();
+                // The new Camera2 device opens asynchronously. Ask for one more keyframe once
+                // fresh frames from the new lens have had time to reach the encoder.
+                previewView.postDelayed(() -> {
+                    try {
+                        if (usingHighSpeedStream && highSpeedStream != null && highSpeedStream.isStreaming()) {
+                            highSpeedStream.requestKeyframe();
+                        }
+                    } catch (Exception ignored) { }
+                }, 450L);
+                updateCameraDiagnostics();
+                status("Câmera high-speed trocada para ID " + target.id + " sem parar o receiver.");
+            } else if (streaming && usingStreamBase && normalStreamSource != null) {
+                normalStreamSource.openCameraId(target.id);
+                selectedCameraId = target.id;
+                if (highSpeedStream != null) {
+                    highSpeedStream.requestKeyframe();
+                    previewView.postDelayed(() -> {
+                        try {
+                            if (usingStreamBase && !usingHighSpeedStream
+                                    && highSpeedStream != null && highSpeedStream.isStreaming()) {
+                                highSpeedStream.requestKeyframe();
+                            }
+                        } catch (Exception ignored) { }
+                    }, 450L);
+                }
+                updateCameraDiagnostics();
+                status("Câmera trocada para ID " + target.id + " sem parar o receiver.");
+            } else {
+                rtspCamera.switchCamera(target.id);
+                selectedCameraId = target.id;
+                if (streaming) {
+                    rtspCamera.requestKeyFrame();
+                    updateCameraDiagnostics();
+                    status("Câmera trocada para ID " + target.id + " sem parar o receiver.");
+                } else {
+                    refreshResolutionOptions();
+                    refreshFpsOptions();
+                    updateCameraDiagnostics();
+                    status("Câmera ID " + target.id + " selecionada.");
+                }
+            }
+        } catch (Exception e) {
+            revertCameraSpinner(previousId);
+            selectedCameraId = previousId;
+            updateCameraDiagnostics();
+            status("Não foi possível trocar para a câmera ID " + target.id + ": " + safeMessage(e));
+        }
+    }
+
+    private void revertCameraSpinner(String cameraId) {
+        if (cameraId == null) return;
+        for (int i = 0; i < cameraOptions.size(); i++) {
+            if (cameraId.equals(cameraOptions.get(i).id)) {
+                ignoreCameraSelection = true;
+                cameraSpinner.setSelection(i);
+                ignoreCameraSelection = false;
+                return;
+            }
+        }
+    }
+
+    private void requestNeededPermissions() {
+        List<String> missing = new ArrayList<>();
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.CAMERA);
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.RECORD_AUDIO);
+        }
+
+        if (missing.isEmpty()) initializeCamera();
+        else requestPermissions(missing.toArray(new String[0]), REQUEST_PERMISSIONS);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQUEST_PERMISSIONS) return;
+
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                micSwitch.setChecked(false);
+                micSwitch.setEnabled(false);
+                if (micDeviceSpinner != null) micDeviceSpinner.setEnabled(false);
+                toast("Microfone não autorizado; vídeo continuará funcionando");
+            }
+            initializeCamera();
+        } else {
+            status("A permissão da câmera é obrigatória para usar o app.");
+            streamButton.setEnabled(false);
+        }
+    }
+
+    private void initializeCamera() {
+        if (cameraReady) return;
+        try {
+            rtspCamera = new RtspServerCamera2(previewView, this, RTSP_PORT);
+            rtspCamera.setVideoCodec(VideoCodec.H264);
+            rtspCamera.getStreamClient().setClientListener(this);
+            rtspCamera.getStreamClient().setLogs(true);
+            rtspCamera.setFpsListener(fps -> runOnUiThread(() -> onMeasuredFps(fps)));
+
+            loadCameraOptions();
+            setupAudioDeviceDiscovery();
+            refreshAudioInputs();
+            refreshResolutionOptions();
+            refreshFpsOptions();
+            updateRtspUrl();
+            updateCameraDiagnostics();
+
+            cameraReady = true;
+            streamButton.setEnabled(true);
+            status("Pronto. CamDroid v" + BuildConfig.VERSION_NAME + ".");
+
+            if (previewView.getHolder().getSurface().isValid()) startPreviewSafely();
+        } catch (Exception e) {
+            status("Falha ao inicializar a câmera: " + safeMessage(e));
+            streamButton.setEnabled(false);
+        }
+    }
+
+    private void loadCameraOptions() throws Exception {
+        cameraOptions.clear();
+        CameraManager manager = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+        String preferredBackId = null;
+
+        for (String cameraId : manager.getCameraIdList()) {
+            CameraCharacteristics c = manager.getCameraCharacteristics(cameraId);
+            Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+            String facingName = facingName(facing);
+            if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK && preferredBackId == null) {
+                preferredBackId = cameraId;
+            }
+
+            float[] focals = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+            Set<String> physicalIds = Collections.emptySet();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                Set<String> ids = c.getPhysicalCameraIds();
+                if (ids != null) physicalIds = new HashSet<>(ids);
+            }
+            Range<Integer>[] aeRanges = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+
+            StringBuilder label = new StringBuilder(facingName).append(" • ID ").append(cameraId);
+            if (focals != null && focals.length > 0) {
+                label.append(" • ").append(formatFocals(focals));
+            }
+            if (!physicalIds.isEmpty()) {
+                label.append(" • física(s): ").append(String.join(",", physicalIds));
+            }
+
+            cameraOptions.add(new CameraOption(cameraId, label.toString(), facingName, focals, physicalIds, aeRanges));
+        }
+
+        if (cameraOptions.isEmpty()) throw new IllegalStateException("Nenhuma câmera disponível");
+
+        selectedCameraId = preferredBackId != null ? preferredBackId : cameraOptions.get(0).id;
+        List<String> labels = new ArrayList<>();
+        int selectedIndex = 0;
+        for (int i = 0; i < cameraOptions.size(); i++) {
+            labels.add(cameraOptions.get(i).label);
+            if (cameraOptions.get(i).id.equals(selectedCameraId)) selectedIndex = i;
+        }
+
+        ignoreCameraSelection = true;
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, R.layout.spinner_item, labels);
+        adapter.setDropDownViewResource(R.layout.spinner_dropdown_item);
+        cameraSpinner.setAdapter(adapter);
+        cameraSpinner.setSelection(selectedIndex);
+        ignoreCameraSelection = false;
+
+        try {
+            rtspCamera.switchCamera(selectedCameraId);
+        } catch (CameraOpenException ignored) {
+            // Preview ainda não abriu; startPreviewSafely tentará o ID selecionado.
+        }
+    }
+
+    private void refreshResolutionOptions() {
+        if (rtspCamera == null || selectedCameraId == null) return;
+        resolutionOptions.clear();
+
+        try {
+            List<Size> supported = new ArrayList<>(rtspCamera.getResolutions(selectedCameraId));
+            supported.sort(Comparator.comparingLong((Size s) -> (long) s.getWidth() * s.getHeight()).reversed());
+
+            addIfSupported(supported, 1920, 1080);
+            addIfSupported(supported, 1280, 720);
+            addIfSupported(supported, 640, 480);
+
+            if (resolutionOptions.isEmpty()) {
+                Set<String> seen = new HashSet<>();
+                for (Size size : supported) {
+                    int max = Math.max(size.getWidth(), size.getHeight());
+                    if (max > 1920) continue;
+                    String key = size.getWidth() + "x" + size.getHeight();
+                    if (seen.add(key)) resolutionOptions.add(new ResolutionOption(size.getWidth(), size.getHeight()));
+                    if (resolutionOptions.size() >= 5) break;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        if (resolutionOptions.isEmpty()) {
+            resolutionOptions.add(new ResolutionOption(1280, 720));
+            resolutionOptions.add(new ResolutionOption(640, 480));
+        }
+
+        List<String> labels = new ArrayList<>();
+        int defaultIndex = 0;
+        for (int i = 0; i < resolutionOptions.size(); i++) {
+            ResolutionOption r = resolutionOptions.get(i);
+            labels.add(r.width + " × " + r.height);
+            if (r.width == 1280 && r.height == 720) defaultIndex = i;
+        }
+
+        ignoreResolutionSelection = true;
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, R.layout.spinner_item, labels);
+        adapter.setDropDownViewResource(R.layout.spinner_dropdown_item);
+        resolutionSpinner.setAdapter(adapter);
+        resolutionSpinner.setSelection(defaultIndex);
+        ignoreResolutionSelection = false;
+    }
+
+    private void refreshFpsOptions() {
+        if (selectedCameraId == null) return;
+        int previous = selectedFpsOrDefault();
+        ResolutionOption resolution = selectedResolutionOrNull();
+        fpsOptions.clear();
+        fpsOptions.add(30);
+
+        boolean supports60 = resolution != null && (
+                cameraSupportsFpsForResolution(selectedCameraId, resolution, 60) ||
+                cameraSupportsHighSpeed(selectedCameraId, resolution)
+        );
+        if (supports60) fpsOptions.add(60);
+
+        List<String> labels = new ArrayList<>();
+        int selection = 0;
+        for (int i = 0; i < fpsOptions.size(); i++) {
+            int value = fpsOptions.get(i);
+            labels.add(value == 60 ? "60 FPS" : "30 FPS");
+            if (value == previous) selection = i;
+        }
+        ignoreFpsSelection = true;
+        setSpinnerStrings(fpsSpinner, labels.toArray(new String[0]));
+        fpsSpinner.setSelection(selection);
+        ignoreFpsSelection = false;
+        updateFpsDiagnostics();
+    }
+
+    private ResolutionOption selectedResolutionOrNull() {
+        if (resolutionSpinner == null || resolutionOptions.isEmpty()) return null;
+        int pos = resolutionSpinner.getSelectedItemPosition();
+        if (pos < 0 || pos >= resolutionOptions.size()) return null;
+        return resolutionOptions.get(pos);
+    }
+
+    private int selectedFpsOrDefault() {
+        int pos = fpsSpinner == null ? -1 : fpsSpinner.getSelectedItemPosition();
+        if (pos >= 0 && pos < fpsOptions.size()) return fpsOptions.get(pos);
+        return 30;
+    }
+
+    private boolean aeRangeIncludes(CameraOption option, int fps) {
+        if (option == null || option.aeRanges == null || option.aeRanges.length == 0) return fps <= 30;
+        for (Range<Integer> range : option.aeRanges) {
+            if (range != null && range.getLower() <= fps && range.getUpper() >= fps) return true;
+        }
+        return false;
+    }
+
+    private double maxFpsFromMinFrameDuration(String cameraId, ResolutionOption resolution) {
+        if (cameraId == null || resolution == null) return 0.0;
+        try {
+            CameraManager manager = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+            CameraCharacteristics c = manager.getCameraCharacteristics(cameraId);
+            StreamConfigurationMap map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            if (map == null) return 0.0;
+            Size size = new Size(resolution.width, resolution.height);
+            long minDurationNs = map.getOutputMinFrameDuration(SurfaceTexture.class, size);
+            if (minDurationNs <= 0L) return 0.0;
+            return 1_000_000_000.0 / minDurationNs;
+        } catch (Exception ignored) {
+            return 0.0;
+        }
+    }
+
+    private boolean cameraSupportsFpsForResolution(String cameraId, ResolutionOption resolution, int fps) {
+        if (fps <= 30) return cameraSupportsResolution(cameraId, resolution);
+        CameraOption option = findCameraOption(cameraId);
+        if (option == null || resolution == null || !cameraSupportsResolution(cameraId, resolution)) return false;
+
+        // RootEncoder/Camera2 normal sessions need both a suitable AE range and an output
+        // configuration fast enough for the requested resolution. A small tolerance avoids
+        // rejecting 59.94-ish hardware because of integer nanosecond rounding.
+        boolean aeAllows = aeRangeIncludes(option, fps);
+        double maxFromDuration = maxFpsFromMinFrameDuration(cameraId, resolution);
+        boolean durationAllows = maxFromDuration <= 0.0 || maxFromDuration >= (fps - 2.0);
+        return aeAllows && durationAllows;
+    }
+
+
+
+    private boolean cameraSupportsHighSpeed(String cameraId, ResolutionOption resolution) {
+        if (cameraId == null || resolution == null) return false;
+        try {
+            CameraManager manager = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+            CameraCharacteristics c = manager.getCameraCharacteristics(cameraId);
+            StreamConfigurationMap map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            if (map == null) return false;
+            Range<Integer>[] ranges = map.getHighSpeedVideoFpsRangesFor(new Size(resolution.width, resolution.height));
+            if (ranges == null) return false;
+            for (Range<Integer> range : ranges) {
+                if (range != null && range.getUpper() >= 120) return true;
+            }
+        } catch (Exception ignored) { }
+        return false;
+    }
+
+    private boolean hasCapability(int[] capabilities, int wanted) {
+        if (capabilities == null) return false;
+        for (int capability : capabilities) {
+            if (capability == wanted) return true;
+        }
+        return false;
+    }
+
+    private String formatSizes(Size[] sizes, int maxItems) {
+        if (sizes == null || sizes.length == 0) return "nenhum";
+        List<String> values = new ArrayList<>();
+        for (int i = 0; i < sizes.length && i < maxItems; i++) {
+            Size size = sizes[i];
+            values.add(size.getWidth() + "×" + size.getHeight());
+        }
+        if (sizes.length > maxItems) values.add("+" + (sizes.length - maxItems));
+        return String.join(", ", values);
+    }
+
+    private String highSpeedDiagnostics(String cameraId, ResolutionOption resolution) {
+        if (cameraId == null) return "High-Speed Camera2: câmera desconhecida";
+        try {
+            CameraManager manager = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+            CameraCharacteristics c = manager.getCameraCharacteristics(cameraId);
+            int[] capabilities = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+            boolean constrainedHighSpeed = hasCapability(
+                    capabilities,
+                    CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO
+            );
+
+            StreamConfigurationMap map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            if (map == null) {
+                return "High-Speed Camera2: StreamConfigurationMap indisponível";
+            }
+
+            Size[] highSpeedSizes;
+            try {
+                highSpeedSizes = map.getHighSpeedVideoSizes();
+            } catch (Exception e) {
+                highSpeedSizes = new Size[0];
+            }
+
+            StringBuilder out = new StringBuilder();
+            out.append("High-Speed Camera2: ")
+                    .append(constrainedHighSpeed ? "CAPABILITY exposta" : "capability não exposta");
+            out.append(" • tamanhos: ").append(formatSizes(highSpeedSizes, 6));
+
+            if (resolution != null && highSpeedSizes != null) {
+                Size requested = new Size(resolution.width, resolution.height);
+                boolean sizeListed = false;
+                for (Size size : highSpeedSizes) {
+                    if (size.getWidth() == requested.getWidth() && size.getHeight() == requested.getHeight()) {
+                        sizeListed = true;
+                        break;
+                    }
+                }
+
+                if (sizeListed) {
+                    try {
+                        Range<Integer>[] ranges = map.getHighSpeedVideoFpsRangesFor(requested);
+                        out.append("\nHigh-Speed ").append(resolution).append(": ")
+                                .append(formatRanges(ranges));
+                        boolean has120OrMore = false;
+                        if (ranges != null) {
+                            for (Range<Integer> range : ranges) {
+                                if (range != null && range.getUpper() >= 120) {
+                                    has120OrMore = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (has120OrMore) {
+                            out.append(" • ✅ candidato para captura 120→60");
+                        }
+                    } catch (Exception e) {
+                        out.append("\nHigh-Speed ").append(resolution).append(": erro ao consultar ranges");
+                    }
+                } else {
+                    out.append("\nHigh-Speed ").append(resolution).append(": não listado");
+                }
+            }
+            return out.toString();
+        } catch (Exception e) {
+            return "High-Speed Camera2: erro " + safeMessage(e);
+        }
+    }
+
+
+    private void setupAudioDeviceDiscovery() {
+        if (audioManager != null) return;
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        if (audioManager == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
+
+        audioDeviceCallback = new AudioDeviceCallback() {
+            @Override
+            public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+                runOnUiThread(() -> refreshAudioInputs());
+            }
+
+            @Override
+            public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+                runOnUiThread(() -> refreshAudioInputs());
+            }
+        };
+        try {
+            audioManager.registerAudioDeviceCallback(audioDeviceCallback, null);
+        } catch (Exception ignored) { }
+    }
+
+    private void refreshAudioInputs() {
+        if (micDeviceSpinner == null) return;
+        int previousId = selectedAudioDeviceId();
+        audioInputOptions.clear();
+        audioInputOptions.add(AudioInputOption.automatic());
+
+        if (hasAudioPermission() && audioManager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                AudioDeviceInfo[] devices = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS);
+                Arrays.sort(devices, Comparator.comparingInt(AudioDeviceInfo::getId));
+                for (AudioDeviceInfo device : devices) {
+                    if (device == null || !device.isSource()) continue;
+                    audioInputOptions.add(new AudioInputOption(device, audioDeviceLabel(device)));
+                }
+            } catch (Exception e) {
+                updateMicDeviceStatus("Não foi possível listar entradas: " + safeMessage(e));
+            }
+        }
+
+        List<String> labels = new ArrayList<>();
+        int selectedIndex = 0;
+        for (int i = 0; i < audioInputOptions.size(); i++) {
+            AudioInputOption option = audioInputOptions.get(i);
+            labels.add(option.label);
+            if (option.device != null && option.device.getId() == previousId) selectedIndex = i;
+        }
+
+        ignoreMicDeviceSelection = true;
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, R.layout.spinner_item, labels);
+        adapter.setDropDownViewResource(R.layout.spinner_dropdown_item);
+        micDeviceSpinner.setAdapter(adapter);
+        micDeviceSpinner.setSelection(selectedIndex);
+        ignoreMicDeviceSelection = false;
+
+        AudioInputOption selected = selectedAudioInputOrAutomatic();
+        updateMicDeviceStatus(selected == null ? "Entrada de áudio: automático" : "Selecionado: " + selected.label);
+    }
+
+    private AudioInputOption selectedAudioInputOrAutomatic() {
+        if (audioInputOptions.isEmpty()) return AudioInputOption.automatic();
+        int position = micDeviceSpinner == null ? 0 : micDeviceSpinner.getSelectedItemPosition();
+        if (position < 0 || position >= audioInputOptions.size()) position = 0;
+        return audioInputOptions.get(position);
+    }
+
+    private int selectedAudioDeviceId() {
+        AudioInputOption option = selectedAudioInputOrAutomatic();
+        return option == null || option.device == null ? -1 : option.device.getId();
+    }
+
+    private boolean applyPreferredAudioDevice(AudioInputOption option, boolean liveChange) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || highSpeedMicSource == null) return false;
+        AudioDeviceInfo device = option == null ? null : option.device;
+        try {
+            boolean accepted = highSpeedMicSource.setPreferredDevice(device);
+            String route = device == null ? "Automático / sistema" : option.label;
+            updateMicDeviceStatus((accepted ? "✓ " : "⚠ ") + "Entrada solicitada: " + route);
+            if (liveChange) {
+                status(accepted
+                        ? "Entrada de áudio alterada ao vivo para " + route + "."
+                        : "O Android não aceitou essa entrada; mantendo o roteamento disponível.");
+            }
+            return accepted;
+        } catch (Exception e) {
+            updateMicDeviceStatus("⚠ Falha ao selecionar entrada: " + safeMessage(e));
+            if (liveChange) status("Não foi possível trocar a entrada de áudio: " + safeMessage(e));
+            return false;
+        }
+    }
+
+    private void updateMicDeviceStatus(String message) {
+        if (micDeviceStatusText != null) runOnUiThread(() -> micDeviceStatusText.setText(message));
+    }
+
+    private String audioDeviceLabel(AudioDeviceInfo device) {
+        String type = audioDeviceTypeName(device.getType());
+        String product = device.getProductName() == null ? "" : device.getProductName().toString().trim();
+        String address = "";
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            String rawAddress = device.getAddress();
+            address = rawAddress == null ? "" : rawAddress.trim();
+        }
+
+        StringBuilder label = new StringBuilder();
+        if (!product.isEmpty()) label.append(product).append(" • ");
+        label.append(type).append(" • ID ").append(device.getId());
+        if (!address.isEmpty()) label.append(" • ").append(address);
+        return label.toString();
+    }
+
+    private String audioDeviceTypeName(int type) {
+        switch (type) {
+            case AudioDeviceInfo.TYPE_BUILTIN_MIC: return "Microfone interno";
+            case AudioDeviceInfo.TYPE_WIRED_HEADSET: return "Headset com fio";
+            case AudioDeviceInfo.TYPE_USB_DEVICE: return "Áudio USB";
+            case AudioDeviceInfo.TYPE_USB_HEADSET: return "Headset USB";
+            case AudioDeviceInfo.TYPE_BLUETOOTH_SCO: return "Bluetooth SCO";
+            case AudioDeviceInfo.TYPE_TELEPHONY: return "Telefonia";
+            case AudioDeviceInfo.TYPE_LINE_ANALOG: return "Entrada analógica";
+            case AudioDeviceInfo.TYPE_LINE_DIGITAL: return "Entrada digital";
+            default: return "Entrada tipo " + type;
+        }
+    }
+
+    private void runHighSpeedProbe() {
+        if (highSpeedProbeRunning || rtspCamera == null) return;
+        if (isStreamingNow()) {
+            status("Pare a câmera/RTSP antes de executar a prova high-speed.");
+            return;
+        }
+        ResolutionOption resolution = selectedResolutionOrNull();
+        if (selectedCameraId == null || resolution == null) {
+            status("Selecione uma câmera e resolução antes do teste high-speed.");
+            return;
+        }
+
+        try {
+            if (rtspCamera.isOnPreview()) rtspCamera.stopPreview();
+        } catch (Exception ignored) { }
+
+        highSpeedProbeRunning = true;
+        setProbeUi(true);
+        fpsDiagnosticsText.setText("Prova real high-speed: preparando Camera2 + MediaCodec…");
+        status("Testando " + resolution + " no ID " + selectedCameraId + " por 5 segundos. O preview ficará parado durante o teste.");
+
+        highSpeedProbe = new HighSpeedProbe(
+                this,
+                selectedCameraId,
+                new Size(resolution.width, resolution.height),
+                5000L,
+                new HighSpeedProbe.Callback() {
+                    @Override
+                    public void onStarted(Range<Integer> cameraRange, int encoderFps) {
+                        runOnUiThread(() -> {
+                            fpsDiagnosticsText.setText("High-Speed REAL em execução • Camera2 " + cameraRange.getLower() + "–" + cameraRange.getUpper() + " • encoder alvo " + encoderFps + " FPS");
+                            status("Sessão constrained high-speed abriu. Medindo frames realmente codificados…");
+                        });
+                    }
+
+                    @Override
+                    public void onFinished(HighSpeedProbe.Result result) {
+                        runOnUiThread(() -> {
+                            highSpeedProbeRunning = false;
+                            highSpeedProbe = null;
+                            setProbeUi(false);
+                            String verdict = result.encodedFps >= 105.0
+                                    ? "✅ HIGH-SPEED REAL CONFIRMADO"
+                                    : "⚠ high-speed abriu, mas o encoder ficou abaixo de 120";
+                            fpsDiagnosticsText.setText(String.format(
+                                    Locale.US,
+                                    "%s • %.1f FPS codificados • %d frames em %.2f s • Camera2 %d–%d",
+                                    verdict,
+                                    result.encodedFps,
+                                    result.encodedFrames,
+                                    result.elapsedSeconds,
+                                    result.cameraRange.getLower(),
+                                    result.cameraRange.getUpper()
+                            ));
+                            status(String.format(Locale.US, "Teste high-speed concluído: %.1f FPS reais no encoder.", result.encodedFps));
+                            startPreviewSafely();
+                        });
+                    }
+
+                    @Override
+                    public void onError(Throwable error) {
+                        runOnUiThread(() -> {
+                            highSpeedProbeRunning = false;
+                            highSpeedProbe = null;
+                            setProbeUi(false);
+                            fpsDiagnosticsText.setText("❌ Prova high-speed falhou: " + safeMessage(error));
+                            status("High-Speed REAL falhou: " + safeMessage(error));
+                            startPreviewSafely();
+                        });
+                    }
+                }
+        );
+        // Give RootEncoder/Camera2 a short moment to release the normal camera session.
+        previewView.postDelayed(() -> {
+            if (highSpeedProbe != null && highSpeedProbeRunning) highSpeedProbe.start();
+        }, 350L);
+    }
+
+    private void setProbeUi(boolean running) {
+        streamButton.setEnabled(!running && cameraReady);
+        cameraSpinner.setEnabled(!running && cameraReady);
+        resolutionSpinner.setEnabled(!running);
+        fpsSpinner.setEnabled(!running);
+        bitrateSpinner.setEnabled(!running && cameraReady);
+        micSwitch.setEnabled(!running && hasAudioPermission());
+        micDeviceSpinner.setEnabled(!running && hasAudioPermission());
+        highSpeedTestButton.setEnabled(!running && cameraReady);
+        highSpeedTestButton.setText(running ? "TESTANDO HIGH-SPEED…" : "TESTAR HIGH-SPEED REAL (5 s)");
+    }
+
+    private void handleLiveFpsChange(int requestedFps) {
+        if (!isStreamingNow()) return;
+        if (requestedFps == activeFps) return;
+
+        try {
+            if (usingHighSpeedStream && highSpeedStream != null) {
+                // High-speed camera stays at ~120 fps. GL decides whether encoder receives 60 or 30 fresh frames.
+                int limit = requestedFps >= 60 ? 60 : 30;
+                highSpeedStream.getGlInterface().forceFpsLimit(limit);
+                activeFps = requestedFps;
+                resetFpsMeasurement();
+                highSpeedStream.requestKeyframe();
+                updateCameraDiagnostics();
+                updateFpsDiagnostics();
+                updateLiveControlsStatus();
+                status("FPS alterado ao vivo para " + requestedFps + " sem desconectar o receiver.");
+                return;
+            }
+
+            revertFpsSpinner(activeFps);
+            status("A sessão normal Camera2 foi iniciada em 30 FPS. Para 60↔30 ao vivo, inicie em 60 FPS High-Speed.");
+        } catch (Exception e) {
+            revertFpsSpinner(activeFps);
+            status("Não foi possível alterar o FPS ao vivo: " + safeMessage(e));
+        }
+    }
+
+    private void revertFpsSpinner(int fps) {
+        for (int i = 0; i < fpsOptions.size(); i++) {
+            if (fpsOptions.get(i) == fps) {
+                ignoreFpsSelection = true;
+                fpsSpinner.setSelection(i);
+                ignoreFpsSelection = false;
+                return;
+            }
+        }
+    }
+
+    private void resetFpsMeasurement() {
+        measuredFps = 0;
+        measuredFpsAverage = 0.0;
+        recentFpsSamples.clear();
+    }
+
+    private boolean cameraSupportsResolution(String cameraId, ResolutionOption resolution) {
+        if (rtspCamera == null || resolution == null) return false;
+        try {
+            for (Size size : rtspCamera.getResolutions(cameraId)) {
+                if (size.getWidth() == resolution.width && size.getHeight() == resolution.height) return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private void addIfSupported(List<Size> supported, int width, int height) {
+        for (Size size : supported) {
+            if (size.getWidth() == width && size.getHeight() == height) {
+                resolutionOptions.add(new ResolutionOption(width, height));
+                return;
+            }
+        }
+    }
+
+    private void startPreviewSafely() {
+        if (rtspCamera == null || !hasCameraPermission() || isStreamingNow() || rtspCamera.isOnPreview()) return;
+        try {
+            if (selectedCameraId != null) rtspCamera.startPreview(selectedCameraId);
+            else rtspCamera.startPreview();
+            updateMinimalPreviewBadge();
+        } catch (Exception e) {
+            status("Preview indisponível: " + safeMessage(e));
+        }
+    }
+
+    private void startStreaming() {
+        if (!hasCameraPermission() || rtspCamera == null || resolutionOptions.isEmpty()) return;
+
+        int resolutionIndex = Math.max(0, resolutionSpinner.getSelectedItemPosition());
+        if (resolutionIndex >= resolutionOptions.size()) resolutionIndex = 0;
+        ResolutionOption resolution = resolutionOptions.get(resolutionIndex);
+        int fps = selectedFpsOrDefault();
+        int bitrateMbps = bitrateMbpsForPosition(bitrateSpinner.getSelectedItemPosition());
+        int bitrate = bitrateMbps * 1_000_000;
+        boolean wantsAudio = micSwitch.isChecked() && hasAudioPermission();
+        AudioInputOption selectedAudioInput = selectedAudioInputOrAutomatic();
+        boolean explicitAudioDevice = selectedAudioInput != null && !selectedAudioInput.isAutomatic();
+
+        if (fps >= 60 && cameraSupportsHighSpeed(selectedCameraId, resolution)) {
+            startHighSpeedStreaming(resolution, bitrateMbps, bitrate, wantsAudio, 60, selectedAudioInput);
+            return;
+        }
+
+        // 30 FPS now uses the same StreamBase renderer as 60 FPS. StreamBase is the RootEncoder
+        // path intended for runtime Activity rotation and keeps aspect state synchronized.
+        startNormalStreamBaseStreaming(resolution, bitrateMbps, bitrate, wantsAudio, selectedAudioInput);
+    }
+
+    private void startNormalStreamBaseStreaming(ResolutionOption resolution, int bitrateMbps, int bitrate,
+                                                boolean wantsAudio, AudioInputOption selectedAudioInput) {
+        try {
+            if (rtspCamera.isOnPreview()) rtspCamera.stopPreview();
+
+            normalStreamSource = new Camera2Source(this);
+            CameraOption selectedOption = findCameraOption(selectedCameraId);
+            if (selectedOption != null && "Frontal".equals(selectedOption.facingName)) {
+                // Camera2Source defaults to BACK. Toggle its initial facing before prepare/start.
+                normalStreamSource.switchCamera();
+            }
+
+            highSpeedMicSource = new MicrophoneSource(MediaRecorder.AudioSource.DEFAULT);
+            highSpeedStream = new RtspServerStream(this, RTSP_PORT, this, normalStreamSource, highSpeedMicSource);
+            highSpeedStream.setVideoCodec(VideoCodec.H264);
+            highSpeedStream.getStreamClient().setClientListener(this);
+            highSpeedStream.getStreamClient().setLogs(true);
+            highSpeedStream.setFpsListener(fpsValue -> runOnUiThread(() -> onMeasuredFps(fpsValue)));
+
+            int rotation = CameraHelper.getCameraOrientation(this);
+            boolean videoPrepared = highSpeedStream.prepareVideo(
+                    resolution.width, resolution.height, bitrate, 30, 1, rotation
+            );
+            if (!videoPrepared) throw new IllegalStateException("Encoder H.264 recusou 30 FPS");
+
+            // Key orientation fix: GlStreamInterface updates camera rotation AND portrait state.
+            highSpeedStream.getGlInterface().setAspectRatioMode(AspectRatioMode.Adjust);
+            highSpeedStream.getGlInterface().setAutoHandleOrientation(true);
+
+            audioWasPrepared = false;
+            if (hasAudioPermission()) {
+                boolean audioPrepared = highSpeedStream.prepareAudio(44100, false, 128000);
+                if (audioPrepared) {
+                    audioWasPrepared = true;
+                    applyPreferredAudioDevice(selectedAudioInput, false);
+                    if (wantsAudio) highSpeedMicSource.unMute();
+                    else highSpeedMicSource.mute();
+                }
+            }
+            highSpeedStream.getStreamClient().setOnlyVideo(!audioWasPrepared);
+
+            resetFpsMeasurement();
+            activeResolution = resolution;
+            activeFps = 30;
+            preparedFps = 30;
+            activeBitrateMbps = bitrateMbps;
+            usingStreamBase = true;
+            usingHighSpeedStream = false;
+
+            highSpeedStream.startStream();
+            highSpeedStream.startPreview(previewView, true);
+
+            if (selectedCameraId != null) {
+                final String targetId = selectedCameraId;
+                previewView.postDelayed(() -> selectExactNormalStreamCamera(targetId), 320L);
+                previewView.postDelayed(() -> selectExactNormalStreamCamera(targetId), 850L);
+            }
+
+            setStreamingUi(true);
+            streamButton.setText("PARAR CÂMERA");
+            updateMinimalPreviewBadge();
+            updateRtspUrl();
+            updateClientCount();
+            updateCameraDiagnostics();
+            updateFpsDiagnostics();
+            updateLiveControlsStatus();
+            status("30 FPS ativo com rotação automática e proporção preservada.");
+        } catch (Exception e) {
+            cleanupHighSpeedStream();
+            activeResolution = null; activeFps = 0; preparedFps = 0;
+            status("Falha ao iniciar 30 FPS: " + safeMessage(e));
+            setStreamingUi(false);
+            startPreviewSafely();
+        }
+    }
+
+    private void selectExactNormalStreamCamera(String targetId) {
+        try {
+            if (!usingStreamBase || usingHighSpeedStream || normalStreamSource == null) return;
+            normalStreamSource.openCameraId(targetId);
+            if (highSpeedStream != null && highSpeedStream.isStreaming()) highSpeedStream.requestKeyframe();
+        } catch (Exception ignored) { }
+    }
+
+    private void startHighSpeedStreaming(ResolutionOption resolution, int bitrateMbps, int bitrate, boolean wantsAudio,
+                                        int outputFps, AudioInputOption selectedAudioInput) {
+        try {
+            if (rtspCamera.isOnPreview()) rtspCamera.stopPreview();
+
+            highSpeedSource = new HighSpeedCamera2Source(this, selectedCameraId);
+            highSpeedMicSource = new MicrophoneSource(MediaRecorder.AudioSource.DEFAULT);
+            highSpeedStream = new RtspServerStream(this, RTSP_PORT, this, highSpeedSource, highSpeedMicSource);
+            highSpeedStream.setVideoCodec(VideoCodec.H264);
+            highSpeedStream.getStreamClient().setClientListener(this);
+            highSpeedStream.getStreamClient().setLogs(true);
+            highSpeedStream.setFpsListener(fpsValue -> runOnUiThread(() -> onMeasuredFps(fpsValue)));
+
+            int rotation = CameraHelper.getCameraOrientation(this);
+            boolean videoPrepared = highSpeedStream.prepareVideo(
+                    resolution.width, resolution.height, bitrate, 60, 1, rotation
+            );
+            if (!videoPrepared) throw new IllegalStateException("Encoder H.264 recusou 60 FPS");
+
+            highSpeedStream.getGlInterface().setAspectRatioMode(AspectRatioMode.Adjust);
+            highSpeedStream.getGlInterface().setAutoHandleOrientation(true);
+
+            audioWasPrepared = false;
+            if (hasAudioPermission()) {
+                boolean audioPrepared = highSpeedStream.prepareAudio(44100, false, 128000);
+                if (audioPrepared) {
+                    audioWasPrepared = true;
+                    applyPreferredAudioDevice(selectedAudioInput, false);
+                    if (wantsAudio) highSpeedMicSource.unMute();
+                    else highSpeedMicSource.mute();
+                }
+            }
+            highSpeedStream.getStreamClient().setOnlyVideo(!audioWasPrepared);
+
+            resetFpsMeasurement();
+            activeResolution = resolution;
+            activeFps = outputFps;
+            preparedFps = 60;
+            activeBitrateMbps = bitrateMbps;
+            usingStreamBase = true;
+            usingHighSpeedStream = true;
+
+            // autoHandle=true keeps the preview resolution synchronized across Activity rotation.
+            highSpeedStream.startStream();
+            highSpeedStream.startPreview(previewView, true);
+            highSpeedStream.getGlInterface().forceFpsLimit(outputFps);
+
+            setStreamingUi(true);
+            streamButton.setText("PARAR CÂMERA");
+            updateMinimalPreviewBadge();
+            updateRtspUrl();
+            updateClientCount();
+            updateCameraDiagnostics();
+            updateFpsDiagnostics();
+            updateLiveControlsStatus();
+            status(outputFps + " FPS: iniciando pipeline de câmera otimizado.");
+            previewView.postDelayed(() -> {
+                if (highSpeedSource == null || !isStreamingNow()) return;
+                if (highSpeedSource.isSamsungNative60Active()) {
+                    status("✅ 60 FPS nativo Samsung ativo.");
+                } else {
+                    status("60 FPS ativo via fallback Camera2 high-speed.");
+                }
+            }, 1200L);
+        } catch (Exception e) {
+            cleanupHighSpeedStream();
+            activeResolution = null; activeFps = 0; preparedFps = 0;
+            status("Falha ao iniciar " + outputFps + " FPS High-Speed: " + safeMessage(e));
+            setStreamingUi(false);
+            startPreviewSafely();
+        }
+    }
+
+    private void stopStreaming() {
+        if (usingStreamBase) {
+            cleanupHighSpeedStream();
+        } else if (rtspCamera != null) {
+            try { if (rtspCamera.isStreaming()) rtspCamera.stopStream(); } catch (Exception ignored) { }
+        }
+        usingStreamBase = false;
+        usingHighSpeedStream = false;
+        activeResolution = null;
+        activeFps = 0;
+        preparedFps = 0;
+        activeBitrateMbps = 0;
+        resetFpsMeasurement();
+        audioWasPrepared = false;
+        streamButton.setText("INICIAR CÂMERA");
+        updateMinimalPreviewBadge();
+        setStreamingUi(false);
+        updateClientCount();
+        refreshResolutionOptions();
+        refreshFpsOptions();
+        updateCameraDiagnostics();
+        status("Câmera parada. Ajuste as opções ou inicie novamente.");
+        startPreviewSafely();
+    }
+
+    private void cleanupHighSpeedStream() {
+        try { if (highSpeedStream != null && highSpeedStream.isOnPreview()) highSpeedStream.stopPreview(); } catch (Exception ignored) { }
+        try { if (highSpeedStream != null && highSpeedStream.isStreaming()) highSpeedStream.stopStream(); } catch (Exception ignored) { }
+        try { if (highSpeedStream != null) highSpeedStream.release(); } catch (Exception ignored) { }
+        highSpeedStream = null;
+        highSpeedSource = null;
+        normalStreamSource = null;
+        highSpeedMicSource = null;
+        usingStreamBase = false;
+        usingHighSpeedStream = false;
+    }
+
+    private void setStreamingUi(boolean streaming) {
+        // Camera, bitrate and microphone stay live. FPS is also live for a session prepared at 60.
+        cameraSpinner.setEnabled(cameraReady);
+        resolutionSpinner.setEnabled(!streaming);
+        fpsSpinner.setEnabled(!streaming || usingHighSpeedStream);
+        bitrateSpinner.setEnabled(cameraReady);
+        micSwitch.setEnabled(hasAudioPermission() && (!streaming || audioWasPrepared));
+        micDeviceSpinner.setEnabled(hasAudioPermission() && (!streaming || usingStreamBase));
+        highSpeedTestButton.setEnabled(!streaming && !highSpeedProbeRunning && cameraReady);
+    }
+
+    private int bitrateMbpsForPosition(int position) {
+        int[] values = new int[]{2, 4, 6, 8};
+        int safe = Math.max(0, Math.min(position, values.length - 1));
+        return values[safe];
+    }
+
+    private void updateLiveControlsStatus() {
+        updateMinimalPreviewBadge();
+    }
+
+    private void updateCameraDiagnostics() {
+        CameraOption option = findCameraOption(selectedCameraId);
+        if (option == null || cameraDiagnosticsText == null) return;
+
+        StringBuilder text = new StringBuilder();
+        text.append("Camera2: ID ").append(option.id)
+                .append(" • LENS_FACING=").append(option.facingName.toUpperCase(Locale.US));
+        if (option.focals != null && option.focals.length > 0) {
+            text.append(" • focal(is) ").append(formatFocals(option.focals));
+        }
+        if (!option.physicalIds.isEmpty()) {
+            text.append("\nPhysical IDs: ").append(String.join(", ", option.physicalIds));
+        } else {
+            text.append("\nPhysical IDs: nenhum exposto");
+        }
+        text.append("\nAE FPS: ").append(formatRanges(option.aeRanges));
+        ResolutionOption diagResolution = activeResolution != null ? activeResolution : selectedResolutionOrNull();
+        if (diagResolution != null) {
+            double maxFps = maxFpsFromMinFrameDuration(option.id, diagResolution);
+            text.append("\n").append(diagResolution).append(" • limite do stream ≈ ")
+                    .append(maxFps > 0.0 ? String.format(Locale.US, "%.1f FPS", maxFps) : "não informado");
+            text.append(" • 60 FPS normal ")
+                    .append(cameraSupportsFpsForResolution(option.id, diagResolution, 60) ? "DISPONÍVEL" : "não disponível");
+            if (cameraSupportsHighSpeed(option.id, diagResolution)) text.append(" • ✅ High-Speed 120→60 DISPONÍVEL");
+        }
+        text.append("\n").append(highSpeedDiagnostics(option.id, diagResolution));
+        if (activeResolution != null) {
+            text.append("\nSessão: base ").append(preparedFps).append(" FPS • saída selecionada ").append(activeFps).append(" FPS");
+        }
+        cameraDiagnosticsText.setText(text.toString());
+    }
+
+    private void updateFpsDiagnostics() {
+        if (fpsDiagnosticsText == null) return;
+        int requested = activeFps > 0 ? activeFps : selectedFpsOrDefault();
+        if (isStreamingNow()) {
+            String measured = recentFpsSamples.isEmpty() ? "…" : String.format(Locale.US, "%.1f", measuredFpsAverage);
+            String verdict = "";
+            if (recentFpsSamples.size() >= 3) {
+                if (requested >= 60) {
+                    verdict = measuredFpsAverage >= 55.0 ? " • ✅ 60 FPS confirmado" : " • ⚠ abaixo de 60 real";
+                } else if (requested == 30) {
+                    verdict = measuredFpsAverage >= 27.0 ? " • ✅ 30 FPS" : " • ⚠ abaixo de 30";
+                }
+            }
+            fpsDiagnosticsText.setText("Solicitado: " + requested + " FPS • real enviado (média): " + measured + verdict);
+        } else {
+            ResolutionOption resolution = selectedResolutionOrNull();
+            boolean normal60 = resolution != null && cameraSupportsFpsForResolution(selectedCameraId, resolution, 60);
+            boolean hs60 = resolution != null && cameraSupportsHighSpeed(selectedCameraId, resolution);
+            if (normal60) fpsDiagnosticsText.setText("60 FPS disponível na sessão Camera2 normal.");
+            else if (hs60) fpsDiagnosticsText.setText("✅ 60 FPS disponível via High-Speed real 120→60.");
+            else fpsDiagnosticsText.setText("30 FPS disponível; esta câmera/resolução não expõe rota High-Speed.");
+        }
+    }
+
+    private CameraOption findCameraOption(String cameraId) {
+        if (cameraId == null) return null;
+        for (CameraOption option : cameraOptions) {
+            if (cameraId.equals(option.id)) return option;
+        }
+        return null;
+    }
+
+    private String facingName(Integer facing) {
+        if (facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT) return "Frontal";
+        if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) return "Traseira";
+        if (facing != null && facing == CameraCharacteristics.LENS_FACING_EXTERNAL) return "Externa";
+        return "Desconhecida";
+    }
+
+    private String formatFocals(float[] focals) {
+        if (focals == null || focals.length == 0) return "—";
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < focals.length; i++) {
+            if (i > 0) b.append("/");
+            b.append(String.format(Locale.US, "%.1f mm", focals[i]));
+        }
+        return b.toString();
+    }
+
+    private String formatRanges(Range<Integer>[] ranges) {
+        if (ranges == null || ranges.length == 0) return "não informado";
+        List<String> values = new ArrayList<>();
+        for (Range<Integer> range : ranges) {
+            if (range != null) values.add(range.getLower() + "–" + range.getUpper());
+        }
+        return values.isEmpty() ? "não informado" : String.join(", ", values);
+    }
+
+    private void updateRtspUrl() {
+        String ip = findLocalIpv4();
+        urlText.setText("rtsp://" + ip + ":" + RTSP_PORT + "/");
+    }
+
+    private String findLocalIpv4() {
+        String fallback = null;
+        try {
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            if (interfaces == null) return "0.0.0.0";
+            for (NetworkInterface networkInterface : Collections.list(interfaces)) {
+                if (!networkInterface.isUp() || networkInterface.isLoopback()) continue;
+                Enumeration<InetAddress> addresses = networkInterface.getInetAddresses();
+                for (InetAddress address : Collections.list(addresses)) {
+                    if (!(address instanceof Inet4Address) || address.isLoopbackAddress()) continue;
+                    String host = address.getHostAddress();
+                    String name = networkInterface.getName() == null ? "" : networkInterface.getName().toLowerCase(Locale.US);
+                    if (name.startsWith("wlan") || name.startsWith("wifi")) return host;
+                    if (address.isSiteLocalAddress() && fallback == null) fallback = host;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return fallback != null ? fallback : "0.0.0.0";
+    }
+
+    private boolean hasCameraPermission() {
+        return checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasAudioPermission() {
+        return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean isStreamingNow() {
+        if (usingStreamBase) return highSpeedStream != null && highSpeedStream.isStreaming();
+        return rtspCamera != null && rtspCamera.isStreaming();
+    }
+
+    private int currentClientCount() {
+        try {
+            if (usingStreamBase && highSpeedStream != null) return highSpeedStream.getStreamClient().getNumClients();
+            if (rtspCamera != null) return rtspCamera.getStreamClient().getNumClients();
+        } catch (Exception ignored) { }
+        return 0;
+    }
+
+    private void onMeasuredFps(int fps) {
+        measuredFps = fps;
+        recentFpsSamples.addLast(fps);
+        while (recentFpsSamples.size() > 5) recentFpsSamples.removeFirst();
+        int total = 0;
+        for (int sample : recentFpsSamples) total += sample;
+        measuredFpsAverage = recentFpsSamples.isEmpty() ? 0.0 : (double) total / recentFpsSamples.size();
+        updateFpsDiagnostics();
+        updateLiveControlsStatus();
+    }
+
+    private void updateClientCount() {
+        int clients = currentClientCount();
+        clientText.setText("Clientes conectados: " + clients);
+    }
+
+    private void status(String message) {
+        runOnUiThread(() -> statusText.setText(message));
+    }
+
+    private void toast(String message) {
+        runOnUiThread(() -> Toast.makeText(this, message, Toast.LENGTH_SHORT).show());
+    }
+
+    private String safeMessage(Throwable t) {
+        String message = t.getMessage();
+        return message == null || message.trim().isEmpty() ? t.getClass().getSimpleName() : message;
+    }
+
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {
+    }
+
+    @Override
+    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        startPreviewSafely();
+    }
+
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        if (usingStreamBase) {
+            // StreamBase owns this SurfaceView callback when startPreview(..., true) is used.
+            return;
+        }
+        if (rtspCamera == null) return;
+        try {
+            if (rtspCamera.isStreaming()) rtspCamera.stopStream();
+            if (rtspCamera.isOnPreview()) rtspCamera.stopPreview();
+        } catch (Exception ignored) { }
+    }
+
+    private void restartIdlePreviewAfterRotation() {
+        if (usingStreamBase || isStreamingNow() || rtspCamera == null || !hasCameraPermission()) return;
+        try {
+            if (rtspCamera.isOnPreview()) rtspCamera.stopPreview();
+        } catch (Exception ignored) { }
+        startPreviewSafely();
+    }
+
+    private void finishPanelReflowWhenReady(int token, boolean expectedPortrait, boolean wasVisible, int attempt) {
+        if (token != panelReflowToken || rootLayout == null) return;
+        int width = rootLayout.getWidth();
+        int height = rootLayout.getHeight();
+        boolean valid = width > 0 && height > 0;
+        boolean portraitNow = valid && height >= width;
+
+        if ((!valid || portraitNow != expectedPortrait) && attempt < 8) {
+            rootLayout.postDelayed(
+                    () -> finishPanelReflowWhenReady(token, expectedPortrait, wasVisible, attempt + 1),
+                    40L
+            );
+            return;
+        }
+
+        updatePanelLayout();
+        updateMinimalPreviewBadge();
+        if (controlsPanel != null && wasVisible && controlsVisible) {
+            controlsPanel.setTranslationX(0f);
+            controlsPanel.setTranslationY(0f);
+            controlsPanel.setAlpha(1f);
+            controlsPanel.setVisibility(View.VISIBLE);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+
+        final boolean wasVisible = controlsVisible;
+        final boolean expectedPortrait = newConfig.orientation == Configuration.ORIENTATION_PORTRAIT;
+        final int token = ++panelReflowToken;
+
+        // Hide the sheet during Android's rotation animation. It is revealed only after the root
+        // view reports the final orientation, already pinned to the correct bottom/right edge.
+        if (controlsPanel != null) {
+            controlsPanel.animate().cancel();
+            controlsPanel.setTranslationX(0f);
+            controlsPanel.setTranslationY(0f);
+            controlsPanel.setAlpha(1f);
+            if (wasVisible) controlsPanel.setVisibility(View.INVISIBLE);
+        }
+        panelDragging = false;
+        lastRootLayoutWidth = -1;
+        lastRootLayoutHeight = -1;
+
+        if (rootLayout != null) {
+            rootLayout.post(() -> finishPanelReflowWhenReady(token, expectedPortrait, wasVisible, 0));
+
+            // Camera2Base is only the idle-preview path. Recreate it after the rotated Surface is
+            // committed so width/height are swapped by Camera2Base correctly. Active RTSP uses
+            // StreamBase auto orientation and is never restarted here.
+            if (!usingStreamBase && !isStreamingNow()) {
+                rootLayout.postDelayed(this::restartIdlePreviewAfterRotation, 180L);
+            }
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (controlsVisible) {
+            // First back gesture while the sheet is open only minimizes the sheet.
+            collapseControlsAnimated();
+            lastBackAtMs = 0L;
+            return;
+        }
+        // Only the clean camera screen uses double-back-to-exit.
+        if (now - lastBackAtMs < 2200L) {
+            super.onBackPressed();
+        } else {
+            lastBackAtMs = now;
+            toast("Volte novamente para sair.");
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (highSpeedProbe != null) {
+            try { highSpeedProbe.stop(); } catch (Exception ignored) { }
+            highSpeedProbe = null;
+        }
+        cleanupHighSpeedStream();
+        if (audioManager != null && audioDeviceCallback != null) {
+            try { audioManager.unregisterAudioDeviceCallback(audioDeviceCallback); } catch (Exception ignored) { }
+        }
+        if (rtspCamera != null) {
+            try {
+                if (rtspCamera.isStreaming()) rtspCamera.stopStream();
+                if (rtspCamera.isOnPreview()) rtspCamera.stopPreview();
+                rtspCamera.setFpsListener(null);
+            } catch (Exception ignored) { }
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public void onConnectionStarted(String url) {
+        status("Servidor RTSP iniciando…");
+    }
+
+    @Override
+    public void onConnectionSuccess() {
+        status("Servidor RTSP ativo. Aguardando o WiFi Cam Receiver conectar.");
+    }
+
+    @Override
+    public void onConnectionFailed(String reason) {
+        runOnUiThread(() -> {
+            statusText.setText("Falha RTSP: " + reason);
+            if (usingStreamBase) cleanupHighSpeedStream();
+            else if (rtspCamera != null && rtspCamera.isStreaming()) {
+                try { rtspCamera.stopStream(); } catch (Exception ignored) { }
+            }
+            activeResolution = null;
+            activeFps = 0;
+            preparedFps = 0;
+            activeBitrateMbps = 0;
+            resetFpsMeasurement();
+            audioWasPrepared = false;
+            streamButton.setText("INICIAR CÂMERA");
+            updateMinimalPreviewBadge();
+            setStreamingUi(false);
+            updateFpsDiagnostics();
+            startPreviewSafely();
+        });
+    }
+
+    @Override
+    public void onDisconnect() {
+        runOnUiThread(this::updateClientCount);
+    }
+
+    @Override
+    public void onAuthError() {
+        status("Erro de autenticação RTSP");
+    }
+
+    @Override
+    public void onAuthSuccess() {
+        status("Autenticação RTSP aceita");
+    }
+
+    @Override
+    public void onNewBitrate(long bitrate) {
+        runOnUiThread(() -> {
+            if (isStreamingNow()) updateLiveControlsStatus();
+        });
+    }
+
+    @Override
+    public void onClientConnected(ServerClient client) {
+        runOnUiThread(() -> {
+            updateClientCount();
+            statusText.setText("Receiver conectado: " + client.getAddress());
+        });
+    }
+
+    @Override
+    public void onClientDisconnected(ServerClient client) {
+        runOnUiThread(() -> {
+            updateClientCount();
+            statusText.setText("Cliente desconectado. O servidor continua ativo.");
+        });
+    }
+
+    @Override
+    public void onClientNewBitrate(long bitrate, ServerClient client) {
+        runOnUiThread(() -> {
+            updateClientCount();
+            clientText.setText(String.format(
+                    Locale.US,
+                    "Clientes conectados: %d • saída %.1f Mbps",
+                    currentClientCount(),
+                    bitrate / 1_000_000.0
+            ));
+        });
+    }
+
+    private static final class CameraOption {
+        final String id;
+        final String label;
+        final String facingName;
+        final float[] focals;
+        final Set<String> physicalIds;
+        final Range<Integer>[] aeRanges;
+
+        CameraOption(String id, String label, String facingName, float[] focals, Set<String> physicalIds, Range<Integer>[] aeRanges) {
+            this.id = id;
+            this.label = label;
+            this.facingName = facingName;
+            this.focals = focals == null ? null : Arrays.copyOf(focals, focals.length);
+            this.physicalIds = new HashSet<>(physicalIds);
+            this.aeRanges = aeRanges == null ? null : Arrays.copyOf(aeRanges, aeRanges.length);
+        }
+    }
+
+    private static final class AudioInputOption {
+        final AudioDeviceInfo device;
+        final String label;
+
+        AudioInputOption(AudioDeviceInfo device, String label) {
+            this.device = device;
+            this.label = label;
+        }
+
+        static AudioInputOption automatic() {
+            return new AudioInputOption(null, "Automático / sistema");
+        }
+
+        boolean isAutomatic() {
+            return device == null;
+        }
+    }
+
+    private static final class ResolutionOption {
+        final int width;
+        final int height;
+
+        ResolutionOption(int width, int height) {
+            this.width = width;
+            this.height = height;
+        }
+
+        @Override
+        public String toString() {
+            return width + "×" + height;
+        }
+    }
+}

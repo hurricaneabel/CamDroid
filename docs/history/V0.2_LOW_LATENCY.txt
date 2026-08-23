@@ -1,0 +1,51 @@
+WiFi Cam OBS v0.2.0 — Low Latency UDP
+=======================================
+
+O que muda
+----------
+- Sai RTSP server.
+- Entra UDP/MPEG-TS direto do Android para o PC.
+- H.264 continua sendo codificado no Android.
+- I-frame reduzido de 2 s para 1 s.
+- Delay do sender UDP configurado em 5 ms.
+- O app passa a pedir o IPv4 do computador.
+- A entrada fixa do OBS é: udp://@:5001
+
+Como aplicar
+------------
+1. Feche o app no celular.
+2. Extraia este ZIP SOBRE a raiz do projeto wifi-cam-obs e aceite substituir os arquivos.
+3. Android Studio: Sync Now (se aparecer).
+4. Execute o app novamente no celular.
+
+Descobrir o IPv4 do PC
+----------------------
+No PowerShell:
+  ipconfig
+
+Procure o adaptador Wi-Fi/Ethernet usado para a mesma rede do celular e copie o campo Endereço IPv4.
+Exemplo: 192.168.0.12
+
+OBS
+---
+1. Fontes -> + -> Fonte de mídia.
+2. Desmarque "Arquivo local".
+3. Entrada: udp://@:5001
+4. Formato de entrada: mpegts
+5. Buffering de rede: 0 MB
+6. Marque decodificação de hardware quando disponível.
+7. Em Opções do FFmpeg use:
+   fflags=nobuffer flags=low_delay analyzeduration=0 probesize=32 max_delay=0
+8. Clique OK.
+9. Só então, no Android, toque INICIAR CÂMERA.
+
+Primeiro teste recomendado
+--------------------------
+- 1280x720
+- 30 FPS
+- 4 Mbps
+- Microfone OFF
+
+Observação
+----------
+UDP foi escolhido para reduzir latência. Em Wi-Fi ruim ele pode apresentar perda de pacotes/artefatos em vez de esperar retransmissões, o que é desejável para um teste de webcam local com baixa latência.

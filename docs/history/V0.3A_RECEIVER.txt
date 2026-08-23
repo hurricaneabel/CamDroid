@@ -1,0 +1,19 @@
+WiFi Cam OBS — V0.3a Windows Receiver
+=====================================
+
+Este patch NÃO substitui o Android V0.2.
+Ele apenas adiciona:
+
+  windows/receiver/
+
+à raiz do projeto.
+
+Aplicação:
+1. Extraia este ZIP na raiz %USERPROFILE%\Documents\wifi-cam-obs
+2. Entre em windows\receiver
+3. Execute setup_windows.ps1
+4. Execute run_receiver.bat
+5. Inicie o receiver antes de tocar INICIAR CÂMERA no Android.
+
+No OBS, use Captura de janela da janela "WiFi Cam OBS - Preview".
+Não use Fonte de mídia nesta fase.

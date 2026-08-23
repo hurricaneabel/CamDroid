@@ -1,0 +1,29 @@
+<resources>
+    <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar" />
+
+    <style name="AppTheme.Dark" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">#0B0D10</item>
+        <item name="android:colorBackground">#0B0D10</item>
+        <item name="android:colorBackgroundFloating">#E615191E</item>
+        <item name="android:textColorPrimary">#F5F7FA</item>
+        <item name="android:textColorSecondary">#AEB8C4</item>
+        <item name="android:colorAccent">#4FC3F7</item>
+        <item name="android:statusBarColor">#0B0D10</item>
+        <item name="android:navigationBarColor">#0B0D10</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+
+    <style name="AppTheme.Light" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">#F3F5F7</item>
+        <item name="android:colorBackground">#F3F5F7</item>
+        <item name="android:colorBackgroundFloating">#F7FFFFFF</item>
+        <item name="android:textColorPrimary">#171A1F</item>
+        <item name="android:textColorSecondary">#5D6672</item>
+        <item name="android:colorAccent">#0277BD</item>
+        <item name="android:statusBarColor">#F3F5F7</item>
+        <item name="android:navigationBarColor">#F3F5F7</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

@@ -1,0 +1,59 @@
+# Android / Gradle
+.gradle/
+**/build/
+.idea/
+*.iml
+local.properties
+.externalNativeBuild/
+.cxx/
+captures/
+
+# Python receiver environments / caches
+**/.venv/
+**/venv/
+**/__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+*.spec
+
+# Receiver generated binaries
+windows/receiver/build/
+windows/receiver/dist/
+
+# OBS plugin bootstrap / build output
+obs-plugin/.build-bootstrap/
+obs-plugin/dist/
+obs-plugin/build*/
+
+# Packaging / release artifacts
+release/
+*.apk
+*.aab
+*.exe
+*.dll
+*.pdb
+
+# Local signing material / secrets
+*.jks
+*.keystore
+*.p12
+*.pfx
+key.properties
+keystore.properties
+
+# Editors / OS
+.vscode/
+.vs/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local captures / diagnostics / logs / temporary reports
+captures/
+*.log
+*.tmp
+*.bak
+*.old
+camdroid_size_report.txt
+camdroid_after_cleanup.txt
