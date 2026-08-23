@@ -1,0 +1,13 @@
+CamDroid v0.6.2 - Icon Assets Patch v6 (even smaller)
+
+Mudança desta revisão:
+- mesmo ícone sem ondas;
+- símbolo Android + câmera ainda menor que na v5;
+- mais margem branca;
+- centralizado no launcher.
+
+Instalação:
+1. Extraia este ZIP na raiz do repositório CamDroid.
+2. Confirme a substituição dos arquivos.
+3. Android Studio -> File -> Sync Project with Gradle Files.
+4. Rode/instale o app novamente.
